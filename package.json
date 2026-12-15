@@ -1,0 +1,40 @@
+{
+  "name": "@inkling/pi-fork-swarm",
+  "version": "0.1.0",
+  "description": "Model-agnostic Pi extension for shared-trunk session-forked parallel coding swarms with isolated git worktrees, MAP-Elites refinement, and judge selection.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "swarm",
+    "session-fork",
+    "map-elites",
+    "kv-cache"
+  ],
+  "files": [
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "tsconfig.json"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}
