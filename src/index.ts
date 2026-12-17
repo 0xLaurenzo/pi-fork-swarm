@@ -166,6 +166,13 @@ const ForkSwarmParams = Type.Object({
 			description: "Maximum tool turns per worker branch (default: 14).",
 		}),
 	),
+	maxScoutTurns: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: 20,
+			description: "Maximum read-only turns for the shared Scout trunk (default: 8).",
+		}),
+	),
 	applyWinner: Type.Optional(
 		Type.Boolean({
 			description:
@@ -846,6 +853,7 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 						islands: params.islands ?? DEFAULT_SWARM_CONFIG.evolution.islands,
 					},
 					maxWorkerTurns: params.maxWorkerTurns ?? DEFAULT_SWARM_CONFIG.maxWorkerTurns,
+					maxScoutTurns: params.maxScoutTurns ?? DEFAULT_SWARM_CONFIG.maxScoutTurns,
 					verification: {
 						...DEFAULT_SWARM_CONFIG.verification,
 						checkCommand: params.checkCommand,
