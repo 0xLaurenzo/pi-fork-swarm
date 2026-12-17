@@ -1,6 +1,6 @@
 # `@inkling/pi-fork-swarm`
 
-A **model-agnostic**, zero-dependency Pi package (`@earendil-works/pi-coding-agent`) that explores the solution space of a coding task in parallel using **shared-trunk session forks**, **isolated git worktrees**, **MAP-Elites quality-diversity refinement**, and **judge-assisted selection**.
+A **model-agnostic**, zero-dependency Pi package (`@earendil-works/pi-coding-agent`) implementing a **CodeEvolve**-inspired evolutionary coding swarm with **shared-trunk session forks**, **isolated git worktrees**, **pluggable MAP-Elites & multi-island ring migration**, **isolated benchmarkable prompt modules**, **repo config (`.pi/swarm.json`)**, and an **interactive Socratic planner (`/swarm plan`)**.
 
 Works with **any model or provider configured in Pi** — Anthropic Claude, OpenAI, Google Gemini, OpenRouter, local Splash / `splash-merkle`, vLLM, llama.cpp, or Ollama — and locks the shared trunk's system prompt and tool schema so every forked branch maximizes prompt / KV cache reuse.
 
@@ -14,62 +14,40 @@ pi -e ./packages/pi-fork-swarm
 pi install ./packages/pi-fork-swarm
 ```
 
-Once exported to its own git repository or published to npm:
-```bash
-pi install git:github.com/<you>/pi-fork-swarm
-# or
-pi install npm:@inkling/pi-fork-swarm
-```
+## Architecture & Workflow
 
-## How It Works
-
-1. **Shared Exploration Trunk (`auto` | `scout` | `live`):**
-   - On a fresh session (or `--fresh`), a single read-only Scout explores the repository (`read`, `grep`, `find`, `ls`) to build one shared conversation trunk.
-   - Inside an active Pi session (`auto` or `--live`), the swarm forks directly off your live conversation branch with zero redundant re-exploration.
-2. **Parallel Isolated Worktree Forks (Gen 0):**
-   - Spawns `N` (default `4`) parallel in-process Pi sessions forked from the exact same trunk, each assigned a distinct engineering niche (`minimal`, `idiomatic`, `edge-hardened`, `structural`) and jailed to its own detached `git worktree` (preserving uncommitted changes as the base snapshot without touching your working tree).
-   - Locks `<cwd>` and tool declarations in `before_agent_start` so all branches share a bit-identical prefix for ~90–99% KV/prompt cache hits.
-3. **Verification Gate & MAP-Elites Refinement (Gen 1..R):**
-   - Automatically detects and runs your project's test command (or uses `--test "<cmd>"`, or `--no-test` for judge-only tasks).
-   - Stores passing and high-fitness stepping-stone candidates in a MAP-Elites archive bucketed by `(churn_tier, scope_tier)` with diff-fingerprint deduplication.
-   - Runs follow-up rounds to **mutate** failing stepping stones, **polish** passing elites, or **recombine** two distinct passing implementations.
-4. **Forked Judge & Safe Apply:**
-   - Compares top elites in a zero-tool forked judge call and presents the winning unified diff (plus alternatives) for interactive review and one-click `git apply` into your working tree.
+1. **Repo Configuration (`.pi/swarm.json`):**
+   - Run `/swarm init [--preset bugfix|feature|refactor|perf]` to scaffold defaults for your repo (`checkCommand`, `testCommand`, optional `benchCommand`, hard `constraints`, `focusPaths`, `evolution` settings, and `trace` output).
+2. **Interactive Socratic Planning (`/swarm plan <task>`):**
+   - Walks you one question at a time through 6 stages while Pi inspects the codebase:
+     1. Scope, focus paths, and hard constraints
+     2. Lexicographic execution fitness (`checkCommand` -> `testCommand` -> optional `benchCommand`)
+     3. Budget math, islands, and CodeEvolve params (`evals/cell >= 3` verified live via `swarm_plan`)
+     4. Custom orthogonal MAP-Elites behavioral axes (`churn`, `scope`, `complexity_delta`, `test_delta`, `subsystem`, `diff_pattern`) with automatic fitness-leak checks
+     5. Isolated prompt component walkthrough & live rendered previews (`/swarm prompts <role>`)
+     6. Save `.pi/swarm-plans/<slug>.json` (and optionally update `.pi/swarm.json`) -> launch with `/swarm --plan <slug> --live` (reusing the planning conversation as the shared KV trunk!).
+3. **Isolated Prompt Modules (`src/prompts/`):**
+   - Every prompt role (`scout`, `seed`, `metaPromptGen`, `metaPromptExec`, `depthExploit`, `inspirationCrossover`, `judge`) is an independently versioned component inside named packs (`codeevolve-v1`, `compact-v1`) paired with 4 task presets (`bugfix`, `feature`, `refactor`, `perf`).
+   - Override a single component in `.pi/swarm.json` or a plan file to A/B-benchmark one prompt change at a time, with exact component IDs logged in every JSON run trace (`.pi/swarm-runs/`).
+4. **CodeEvolve Evolutionary Loop:**
+   - **Shared Trunk (`auto` | `scout` | `live`):** locks `<cwd>` and the 7-tool schema bit-for-bit across Scout, Workers, Meta-Prompter, and Judge so all operator prompts sit cleanly at the trailing `user` turn.
+   - **Gen 0 Seeds:** launches `N` parallel isolated git-worktree forks across `1..M` islands.
+   - **Gen 1..R Operators:**
+     - **Depth Exploitation (`depth_exploit`):** exact `1/rk(S)` rank-selected parent + `$k$` ordered recent ancestors (text-space refinement gradient).
+     - **Inspiration-Based Crossover (`inspiration_crossover`):** rank-selected parent + `$\iota$` rank-sampled **non-ancestor** inspirations (excluding the parent's entire lineage across cells).
+     - **Stall-Triggered Meta-Prompting (`meta_prompt`):** uniformly selects a strategy `$P$`, forks a zero-tool meta-prompter (`$P \to P'$`), and executes `$P'$` in a clean worktree with **zero** ancestors or inspirations.
+     - **Ring Migration:** copies top elites `0 → 1 → ... → M-1 → 0` every `$T$` rounds when `--islands > 1`, competing strictly within matching behavioral cells.
+   - **Lexicographic Verification Gate & Forked Judge:** separates compile failures (`checkCommand`), partial test passes, full passes, and optional benchmark metrics, then runs a rubric-guided zero-tool Judge and writes a structured JSON trace.
 
 ## Usage
 
-### Slash command (`/swarm`)
-
 ```text
-/swarm Fix the panic when parsing empty headers
-/swarm --branches 4 --rounds 2 --test "cargo test -p my-crate" Fix empty header parsing
-/swarm --fresh --model anthropic/claude-sonnet-4-5 --thinking medium Refactor auth middleware
-/swarm --live --no-test Explore 4 alternative designs for the plugin API
-```
-
-| Flag | Default | Description |
-|---|---:|---|
-| `--branches, -b <n>` | `4` | Parallel forked workers per round (`1..8`) |
-| `--rounds, -r <n>` | `1` | Refinement rounds after Gen 0 (`0..4`) |
-| `--turns <n>` | `14` | Max tool turns per worker |
-| `--scout-turns <n>` | `8` | Max read-only turns for Scout trunk |
-| `--test <cmd>` | auto | Verification shell command (run inside each worker's worktree) |
-| `--no-test` | `false` | Skip automated test gate (rank & judge by code quality + diff) |
-| `--trunk <mode>` | `auto` | `auto` (use live session if non-empty else Scout), `scout` (`--fresh`), or `live` (`--live`) |
-| `--model <provider/id>` | active | Override model for swarm workers & judge (inherits current Pi model by default) |
-| `--thinking <level>` | active | Override thinking level (`off\|minimal\|low\|medium\|high\|xhigh`) |
-| `--apply` | `false` | Automatically apply the winning patch to the working tree (interactive prompt otherwise) |
-
-### LLM tool (`fork_swarm`)
-
-Pi can also invoke the `fork_swarm` tool autonomously when you ask it to compare multiple implementations or run an evolutionary search over candidate fixes.
-
-## Standalone Export
-
-This directory is strictly compartmentalized — it imports **only** Node.js built-ins and Pi's host-provided peer packages (`@earendil-works/pi-*`, `typebox`), with zero references to the parent monorepo. To export it as a standalone repository:
-
-```bash
-git subtree split --prefix=packages/pi-fork-swarm -b export-pi-fork-swarm
+/swarm init --preset bugfix
+/swarm plan --preset feature Add streaming JSON decoder
+/swarm prompts depthExploit --pack codeevolve-v1 --preset bugfix
+/swarm plans
+/swarm --plan add-streaming-json-decoder --live
+/swarm --preset perf --pack compact-v1 --branches 4 --rounds 2 --bench "cargo bench" Speed up parser
 ```
 
 ## Development & Tests

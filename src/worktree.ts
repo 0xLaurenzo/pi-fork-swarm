@@ -1,27 +1,46 @@
 /**
- * Isolated git worktree management for parallel swarm workers.
+ * Worktree separation for parallel swarm workers (trusted execution).
  *
  * Design invariants:
- * - Never mutates the user's live working tree, index, or branches during exploration.
- * - Preserves the user's uncommitted tracked edits inside each worker's detached
- *   worktree via a local snapshot commit, so `extractDiff` returns ONLY the worker's
- *   incremental changes and `applyPatchToRepo` applies cleanly on top of the user's tree.
- * - Cleans up all temporary worktrees even on abort/error.
+ * - Sanitizes inherited `GIT_*` environment overrides so operations never redirect
+ *   outside the target repository or detached worktree.
+ * - Verifies a single canonical baseline (HEAD + optional tracked dirty snapshot) and
+ *   fails closed on any Git failure instead of silently falling back to HEAD.
+ * - Verifies worktree top-level path & re-detaches HEAD before every destructive
+ *   `git reset --hard` / `git clean -fdx`, ensuring a worker cannot move shared branches.
+ * - Extracts canonical binary-capable patches (`--binary --no-ext-diff`) using
+ *   NUL-delimited `git ls-files -z` and structured `git diff --numstat -z`.
+ * - Cleans up only owned temporary worktrees (never runs repo-wide `git worktree prune`).
  */
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { promisify } from "node:util";
 
-const execFileAsync = promisify(execFile);
+const GIT_OVERRIDE_KEYS = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_PREFIX",
+	"GIT_NAMESPACE",
+	"GIT_SUPER_PREFIX",
+] as const;
 
-const GIT_ENV: NodeJS.ProcessEnv = {
-	...process.env,
-	GIT_TERMINAL_PROMPT: "0",
-	GIT_CONFIG_GLOBAL: "/dev/null",
-};
+export function buildSanitizedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...baseEnv };
+	for (const key of GIT_OVERRIDE_KEYS) {
+		delete env[key];
+	}
+	env.GIT_TERMINAL_PROMPT = "0";
+	env.GIT_CONFIG_GLOBAL = "/dev/null";
+	env.GIT_CONFIG_NOSYSTEM = "1";
+	return env;
+}
 
 interface GitRunResult {
 	stdout: string;
@@ -36,17 +55,16 @@ async function runGit(cwd: string, args: string[], input?: string): Promise<GitR
 			args,
 			{
 				cwd,
-				env: GIT_ENV,
-				maxBuffer: 32 * 1024 * 1024,
+				env: buildSanitizedGitEnv(),
+				maxBuffer: 64 * 1024 * 1024,
 			},
 			(error, stdout, stderr) => {
 				if (!error) {
 					resolve({ stdout: stdout ?? "", stderr: stderr ?? "", exitCode: 0 });
 					return;
 				}
-				const code = typeof (error as NodeJS.ErrnoException & { code?: number | string }).code === "number"
-					? ((error as unknown as { code: number }).code)
-					: 1;
+				const rawCode = (error as NodeJS.ErrnoException & { code?: number | string }).code;
+				const code = typeof rawCode === "number" ? rawCode : 1;
 				resolve({ stdout: stdout ?? "", stderr: stderr ?? String(error), exitCode: code });
 			},
 		);
@@ -80,137 +98,308 @@ async function resolveHeadCommit(repoRoot: string): Promise<string> {
 export interface ManagedWorktree {
 	slot: number;
 	dir: string;
+	/** Per-slot scratch directory outside the worktree (used for Cargo target / build caches). */
+	buildDir: string;
 	baseCommit: string;
 }
 
-/** Manages a pool of isolated detached git worktrees rooted at the user's current tree state. */
+export interface ExtractedPatch {
+	diff: string;
+	filesTouched: string[];
+	churnLoc: number;
+	treeHash: string;
+}
+
+/** Parse `git diff --numstat -z` output accurately across spaces, renames, binary, and non-ASCII paths. */
+export function parseNumstatZ(stdout: string): { filesTouched: string[]; churnLoc: number } {
+	if (!stdout) return { filesTouched: [], churnLoc: 0 };
+	const parts = stdout.split("\0");
+	const files = new Set<string>();
+	let churnLoc = 0;
+
+	for (let i = 0; i < parts.length; i++) {
+		const entry = parts[i];
+		if (!entry) continue;
+		const tab1 = entry.indexOf("\t");
+		if (tab1 < 0) continue;
+		const tab2 = entry.indexOf("\t", tab1 + 1);
+		if (tab2 < 0) continue;
+
+		const addedStr = entry.slice(0, tab1);
+		const removedStr = entry.slice(tab1 + 1, tab2);
+		const pathPart = entry.slice(tab2 + 1);
+
+		const added = addedStr === "-" ? 0 : Number.parseInt(addedStr, 10) || 0;
+		const removed = removedStr === "-" ? 0 : Number.parseInt(removedStr, 10) || 0;
+		churnLoc += added + removed;
+
+		if (pathPart === "") {
+			// Rename/copy entry in `-z`: next two NUL fields are oldPath and newPath.
+			const oldPath = parts[++i];
+			const newPath = parts[++i];
+			if (oldPath) files.add(oldPath);
+			if (newPath) files.add(newPath);
+		} else {
+			files.add(pathPart);
+		}
+	}
+
+	return {
+		filesTouched: [...files].sort(),
+		churnLoc,
+	};
+}
+
+/** Manages a pool of detached git worktrees rooted at one verified baseline snapshot. */
 export class WorktreePool {
 	readonly repoRoot: string;
 	readonly headCommit: string;
+	/** Hash of `(headCommit + baseDirtyPatch)` identifying the exact starting workspace baseline. */
+	readonly baselineFingerprint: string;
 	private readonly baseDirtyPatch: string;
 	private readonly tempRoot: string;
 	private readonly worktrees: ManagedWorktree[] = [];
+	/** Canonical snapshot commit reused across every slot when the user has tracked dirty changes. */
+	private canonicalBaseCommit: string;
 
-	private constructor(repoRoot: string, headCommit: string, baseDirtyPatch: string, tempRoot: string) {
+	private constructor(
+		repoRoot: string,
+		headCommit: string,
+		baseDirtyPatch: string,
+		baselineFingerprint: string,
+		tempRoot: string,
+	) {
 		this.repoRoot = repoRoot;
 		this.headCommit = headCommit;
 		this.baseDirtyPatch = baseDirtyPatch;
+		this.baselineFingerprint = baselineFingerprint;
 		this.tempRoot = tempRoot;
+		this.canonicalBaseCommit = headCommit;
 	}
 
 	static async create(repoRoot: string): Promise<WorktreePool> {
 		const resolved = await resolveGitRepoRoot(repoRoot);
 		const headCommit = await resolveHeadCommit(resolved);
-		// Capture any uncommitted tracked changes in the user's working tree so workers
-		// build on top of the user's live workspace without ever touching it.
-		const dirty = await runGit(resolved, ["diff", "--binary", "HEAD"]);
-		const dirtyPatch = dirty.exitCode === 0 ? dirty.stdout : "";
-		const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-fork-swarm-"));
-		return new WorktreePool(resolved, headCommit, dirtyPatch, tempRoot);
+		// Fail closed if capturing the user's tracked dirty state fails (never silently fall back to HEAD).
+		const dirty = await runGit(resolved, ["diff", "--binary", "--no-ext-diff", "HEAD"]);
+		if (dirty.exitCode !== 0) {
+			throw new Error(
+				`Failed to snapshot uncommitted workspace changes from ${resolved}: ${dirty.stderr.trim() || `git diff exited ${dirty.exitCode}`}`,
+			);
+		}
+		const dirtyPatch = dirty.stdout;
+		const baselineFingerprint = createHash("sha256")
+			.update(headCommit)
+			.update("\0")
+			.update(dirtyPatch)
+			.digest("hex")
+			.slice(0, 16);
+		const rawTempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-fork-swarm-"));
+		const tempRoot = fs.realpathSync(rawTempRoot);
+		return new WorktreePool(resolved, headCommit, dirtyPatch, baselineFingerprint, tempRoot);
 	}
 
-	/** Allocate `count` clean isolated worktrees (each snapshotting HEAD + any local dirty edits). */
+	/** Verify that `wt.dir` is still our intended detached worktree inside `this.tempRoot`. */
+	private async verifyWorktreeBoundary(wt: ManagedWorktree): Promise<void> {
+		const realDir = fs.realpathSync(wt.dir);
+		if (!realDir.startsWith(`${this.tempRoot}${path.sep}`)) {
+			throw new Error(`Worktree path escaped pool directory: ${realDir}`);
+		}
+		const top = await runGit(realDir, ["rev-parse", "--show-toplevel"]);
+		if (top.exitCode !== 0 || !top.stdout.trim()) {
+			throw new Error(`Worktree metadata damaged at ${realDir}: ${top.stderr.trim()}`);
+		}
+		const realTop = fs.realpathSync(top.stdout.trim());
+		if (realTop !== realDir) {
+			throw new Error(`Refusing destructive git op: top-level ${realTop} !== worktree ${realDir}`);
+		}
+	}
+
+	/** Allocate `count` isolated detached worktrees sharing one verified canonical baseline commit. */
 	async allocateSlots(count: number): Promise<ManagedWorktree[]> {
 		for (let slot = this.worktrees.length; slot < count; slot++) {
 			const dir = path.join(this.tempRoot, `slot-${slot}`);
-			const add = await runGit(this.repoRoot, ["worktree", "add", "--detach", dir, this.headCommit]);
+			const buildDir = path.join(this.tempRoot, `build-${slot}`);
+			await fs.promises.mkdir(buildDir, { recursive: true });
+
+			const add = await runGit(this.repoRoot, [
+				"worktree",
+				"add",
+				"--detach",
+				dir,
+				this.canonicalBaseCommit,
+			]);
 			if (add.exitCode !== 0) {
-				throw new Error(`Failed to create isolated git worktree ${dir}: ${add.stderr.trim()}`);
+				throw new Error(`Failed to create detached git worktree ${dir}: ${add.stderr.trim()}`);
 			}
-			let baseCommit = this.headCommit;
-			if (this.baseDirtyPatch.trim().length > 0) {
-				const ap = await runGit(dir, ["apply", "--whitespace=nowarn", "-"], this.baseDirtyPatch);
-				if (ap.exitCode === 0) {
-					await runGit(dir, ["add", "-A"]);
-					const commitRes = await runGit(dir, [
-						"-c",
-						"user.name=pi-fork-swarm",
-						"-c",
-						"user.email=swarm@local",
-						"-c",
-						"commit.gpgsign=false",
-						"commit",
-						"--no-verify",
-						"-m",
-						"pi-fork-swarm base snapshot",
-					]);
-					if (commitRes.exitCode === 0) {
-						const rev = await runGit(dir, ["rev-parse", "HEAD"]);
-						if (rev.exitCode === 0 && rev.stdout.trim()) {
-							baseCommit = rev.stdout.trim();
-						}
-					}
+
+			// Build the canonical dirty-workspace snapshot commit ONCE on slot 0 and reuse across all slots.
+			if (slot === 0 && this.baseDirtyPatch.length > 0 && this.canonicalBaseCommit === this.headCommit) {
+				const ap = await runGit(dir, ["apply", "--binary", "--whitespace=nowarn", "-"], this.baseDirtyPatch);
+				if (ap.exitCode !== 0) {
+					throw new Error(
+						`Failed to replay uncommitted workspace changes into isolated baseline: ${ap.stderr.trim()}`,
+					);
 				}
+				const addAll = await runGit(dir, ["add", "-A"]);
+				if (addAll.exitCode !== 0) {
+					throw new Error(`Failed to stage baseline snapshot: ${addAll.stderr.trim()}`);
+				}
+				const commitRes = await runGit(dir, [
+					"-c",
+					"user.name=pi-fork-swarm",
+					"-c",
+					"user.email=swarm@local",
+					"-c",
+					"commit.gpgsign=false",
+					"commit",
+					"--no-verify",
+					"-m",
+					"pi-fork-swarm base snapshot",
+				]);
+				if (commitRes.exitCode !== 0) {
+					throw new Error(`Failed to commit isolated baseline snapshot: ${commitRes.stderr.trim()}`);
+				}
+				const rev = await runGit(dir, ["rev-parse", "--verify", "HEAD"]);
+				if (rev.exitCode !== 0 || !rev.stdout.trim()) {
+					throw new Error(`Failed to resolve baseline snapshot commit: ${rev.stderr.trim()}`);
+				}
+				this.canonicalBaseCommit = rev.stdout.trim();
 			}
-			this.worktrees.push({ slot, dir, baseCommit });
+
+			this.worktrees.push({
+				slot,
+				dir: fs.realpathSync(dir),
+				buildDir: fs.realpathSync(buildDir),
+				baseCommit: this.canonicalBaseCommit,
+			});
 		}
 		return this.worktrees.slice(0, count);
 	}
 
-	/** Reset a worktree cleanly back to its base snapshot, optionally applying a parent diff. */
+	/**
+	 * Reset a worktree cleanly back to its detached base snapshot (including removing ignored files),
+	 * optionally applying a parent diff. Fails closed if any git invariant or command fails.
+	 */
 	async resetSlot(wt: ManagedWorktree, parentDiff?: string): Promise<boolean> {
-		await runGit(wt.dir, ["reset", "--hard", wt.baseCommit]);
-		await runGit(wt.dir, ["clean", "-fd"]);
-		if (parentDiff && parentDiff.trim().length > 0) {
-			const ap = await runGit(wt.dir, ["apply", "--whitespace=nowarn", "-"], parentDiff);
+		try {
+			await this.verifyWorktreeBoundary(wt);
+		} catch {
+			return false;
+		}
+		// Always force-detach onto `wt.baseCommit` first so if a worker switched to a named branch,
+		// `reset --hard` can NEVER rewrite that shared branch ref!
+		const detach = await runGit(wt.dir, ["checkout", "--detach", "--force", wt.baseCommit]);
+		if (detach.exitCode !== 0) return false;
+
+		const reset = await runGit(wt.dir, ["reset", "--hard", wt.baseCommit]);
+		if (reset.exitCode !== 0) return false;
+
+		// Remove both untracked AND ignored files so clean-slate jobs (e.g. Meta-Prompting) inherit zero residue.
+		const clean = await runGit(wt.dir, ["clean", "-fdx"]);
+		if (clean.exitCode !== 0) return false;
+
+		if (parentDiff && parentDiff.length > 0) {
+			const ap = await runGit(wt.dir, ["apply", "--binary", "--whitespace=nowarn", "-"], parentDiff);
 			return ap.exitCode === 0;
 		}
 		return true;
 	}
 
 	/**
-	 * Extract the unified diff produced by a worker relative to `wt.baseCommit`,
-	 * including newly created non-ignored files.
+	 * Extract a canonical, binary-capable patch relative to `wt.baseCommit`,
+	 * preserving exact filenames (spaces/non-ASCII), file modes, and binary payloads.
 	 */
-	async extractDiff(wt: ManagedWorktree): Promise<{ diff: string; filesTouched: string[]; churnLoc: number }> {
-		// Stage new untracked (non-ignored) files with intent-to-add so `git diff` includes them.
-		const untracked = await runGit(wt.dir, ["ls-files", "--others", "--exclude-standard"]);
-		if (untracked.exitCode === 0 && untracked.stdout.trim()) {
-			const files = untracked.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+	async extractDiff(wt: ManagedWorktree): Promise<ExtractedPatch> {
+		await this.verifyWorktreeBoundary(wt);
+
+		const untracked = await runGit(wt.dir, ["ls-files", "--others", "--exclude-standard", "-z"]);
+		if (untracked.exitCode !== 0) {
+			throw new Error(`git ls-files failed in ${wt.dir}: ${untracked.stderr.trim()}`);
+		}
+		if (untracked.stdout.length > 0) {
+			const files = untracked.stdout.split("\0").filter((f) => f.length > 0);
 			if (files.length > 0) {
-				await runGit(wt.dir, ["add", "-N", "--", ...files]);
+				const addN = await runGit(wt.dir, ["add", "-N", "--", ...files]);
+				if (addN.exitCode !== 0) {
+					throw new Error(`git add -N failed in ${wt.dir}: ${addN.stderr.trim()}`);
+				}
 			}
 		}
 
-		const diffRes = await runGit(wt.dir, ["diff", wt.baseCommit, "--"]);
-		const diff = diffRes.exitCode === 0 ? diffRes.stdout : "";
-		const { filesTouched, churnLoc } = analyzeDiff(diff);
-		return { diff, filesTouched, churnLoc };
+		const [diffRes, numstatRes] = await Promise.all([
+			runGit(wt.dir, ["diff", "--binary", "--no-ext-diff", wt.baseCommit, "--"]),
+			runGit(wt.dir, ["diff", "--numstat", "-z", "--no-ext-diff", wt.baseCommit, "--"]),
+		]);
+		if (diffRes.exitCode !== 0) {
+			throw new Error(`git diff failed in ${wt.dir}: ${diffRes.stderr.trim()}`);
+		}
+
+		const diff = diffRes.stdout;
+		const stats =
+			numstatRes.exitCode === 0 ? parseNumstatZ(numstatRes.stdout) : analyzeDiff(diff);
+		const treeHash = createHash("sha256").update(diff).digest("hex").slice(0, 16);
+
+		return {
+			diff,
+			filesTouched: stats.filesTouched,
+			churnLoc: stats.churnLoc,
+			treeHash,
+		};
 	}
 
-	/** Verify whether a unified diff applies cleanly to the user's real repository working tree. */
+	/** Verify whether a unified/binary patch applies cleanly to the user's real repository working tree. */
 	async canApplyToRepo(diff: string): Promise<{ ok: boolean; error?: string }> {
 		if (!diff.trim()) return { ok: false, error: "Empty diff" };
-		const res = await runGit(this.repoRoot, ["apply", "--check", "--whitespace=nowarn", "-"], diff);
+		const res = await runGit(
+			this.repoRoot,
+			["apply", "--check", "--binary", "--whitespace=nowarn", "-"],
+			diff,
+		);
 		if (res.exitCode !== 0) {
 			return { ok: false, error: res.stderr.trim() || "git apply --check failed" };
 		}
 		return { ok: true };
 	}
 
-	/** Apply a winning unified diff cleanly to the user's live working tree. */
-	async applyPatchToRepo(diff: string): Promise<{ ok: boolean; error?: string }> {
+	/** Apply a winning patch cleanly to the user's live working tree, verifying HEAD hasn't drifted if requested. */
+	async applyPatchToRepo(
+		diff: string,
+		expectedHeadCommit?: string,
+	): Promise<{ ok: boolean; error?: string }> {
+		if (expectedHeadCommit) {
+			const currentHead = await resolveHeadCommit(this.repoRoot);
+			if (currentHead !== expectedHeadCommit) {
+				return {
+					ok: false,
+					error: `Repository HEAD changed (${expectedHeadCommit.slice(0, 8)} → ${currentHead.slice(0, 8)}) since swarm started; refusing auto-apply.`,
+				};
+			}
+		}
 		const check = await this.canApplyToRepo(diff);
 		if (!check.ok) return check;
-		const res = await runGit(this.repoRoot, ["apply", "--whitespace=nowarn", "-"], diff);
+		const res = await runGit(
+			this.repoRoot,
+			["apply", "--binary", "--whitespace=nowarn", "-"],
+			diff,
+		);
 		if (res.exitCode !== 0) {
 			return { ok: false, error: res.stderr.trim() || "git apply failed" };
 		}
 		return { ok: true };
 	}
 
-	/** Remove all temporary worktrees and scratch directories. Safe to call multiple times. */
+	/** Remove ONLY temporary worktrees owned by this pool (never runs repo-wide `git worktree prune`). */
 	async dispose(): Promise<void> {
 		for (const wt of this.worktrees) {
 			await runGit(this.repoRoot, ["worktree", "remove", "--force", wt.dir]);
 		}
 		this.worktrees.length = 0;
-		await runGit(this.repoRoot, ["worktree", "prune"]);
 		await fs.promises.rm(this.tempRoot, { recursive: true, force: true }).catch(() => {});
 	}
 }
 
-/** Extract touched file paths and added+removed LOC count from a unified git diff. */
+/** Fallback text diff analyzer (prefer `parseNumstatZ` for live git extractions). */
 export function analyzeDiff(diff: string): { filesTouched: string[]; churnLoc: number } {
 	const files = new Set<string>();
 	let added = 0;

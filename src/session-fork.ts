@@ -2,14 +2,21 @@
  * Model-agnostic Pi SDK session forker.
  *
  * Uses `@earendil-works/pi-coding-agent` in-process (`createAgentSession` +
- * `SessionManager.inMemory`) so every forked worker:
- *   1. Works with ANY model/provider configured in Pi (Anthropic, OpenAI, Gemini,
- *      Splash / splash-merkle, vLLM, llama.cpp, OpenRouter, etc.).
- *   2. Executes built-in tools strictly inside its own isolated `git worktree`.
- *   3. Locks `<cwd>` and the tool schema bit-for-bit identically across Scout,
- *      all parallel forked workers, and the Judge to maximize KV/prompt cache reuse.
+ * `SessionManager.inMemory`) so every forked child:
+ *   1. Works with models/providers configured in Pi's `auth.json` / `models.json`.
+ *   2. Enforces worktree path containment on `edit` / `write` (blocking absolute
+ *      or symlink escapes back into the user's real checkout).
+ *   3. Assigns a unique child `sessionId` per fork so disposing one worker never
+ *      closes another concurrent worker's or the live parent's transport resources.
+ *   4. Locks `<cwd>` and the 7-tool schema across Scout, Workers, Meta-Prompter,
+ *      and Judge for best-effort KV/prompt cache reuse.
+ *   5. Captures ONLY fresh assistant output generated during this invocation (never
+ *      falling back to stale trunk text on provider failure) and enforces turn
+ *      budgets cleanly at `turn_end` after permitted tool calls complete.
  */
 
+import { randomUUID } from "node:crypto";
+import * as path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import {
@@ -21,17 +28,20 @@ import {
 	getAgentDir,
 	ModelRuntime,
 	type ReadonlySessionManager,
-	type SessionEntry,
 	type SessionHeader,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { checkPathWithinWorktree, trimToCompleteTurnBoundary } from "./helpers.ts";
 import type { TokenUsageSummary } from "./types.ts";
 
-/** Canonical tool set kept identical across Scout, Workers, and Judge for 100% prefix stability. */
+export { checkPathWithinWorktree, trimToCompleteTurnBoundary };
+
+/** Canonical tool set kept identical across Scout, Workers, Meta-Prompter, and Judge. */
 export const SWARM_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
 
 const MUTATING_TOOLS = new Set(["edit", "write", "bash"]);
+const WRITE_PATH_TOOLS = new Set(["edit", "write"]);
 
 export interface TrunkSnapshot {
 	repoRoot: string;
@@ -47,7 +57,8 @@ export interface ChildRunOptions {
 	modelRuntime: ModelRuntime;
 	model: Model<any>;
 	thinkingLevel?: ThinkingLevel;
-	mode: "scout" | "worker" | "judge";
+	projectTrusted?: boolean;
+	mode: "scout" | "worker" | "judge" | "meta_prompt";
 	prompt: string;
 	maxTurns: number;
 	trunk?: TrunkSnapshot;
@@ -56,11 +67,14 @@ export interface ChildRunOptions {
 }
 
 export interface ChildRunResult {
+	/** Fresh assistant text emitted during THIS child run (empty if the call errored or produced no text). */
 	finalText: string;
 	turns: number;
 	usage: TokenUsageSummary;
+	/** Populated ONLY for `scout` mode (empty array for workers/judge/meta_prompt to avoid redundant clones). */
 	fileEntries: FileEntry[];
 	aborted: boolean;
+	hitTurnLimit: boolean;
 	error?: string;
 }
 
@@ -79,15 +93,38 @@ export function addUsage(acc: TokenUsageSummary, delta: TokenUsageSummary): Toke
 	};
 }
 
-/** Resolve the target model for the swarm (explicit override or inherited active Pi model). */
+/** Create a Pi `ModelRuntime` using valid `CreateModelRuntimeOptions` derived from `agentDir`. */
+export async function createSwarmModelRuntime(
+	agentDir: string = getAgentDir(),
+	signal?: AbortSignal,
+): Promise<ModelRuntime> {
+	return ModelRuntime.create({
+		authPath: path.join(agentDir, "auth.json"),
+		modelsPath: path.join(agentDir, "models.json"),
+		signal,
+	});
+}
+
+/** Resolve and preflight-verify the target model for the swarm before allocating worktrees. */
 export async function resolveSwarmModel(
 	modelRuntime: ModelRuntime,
 	activeModel: Model<any> | undefined,
 	override?: string,
 ): Promise<Model<any>> {
+	const available = await modelRuntime.getAvailable();
+
 	if (!override) {
-		if (activeModel) return activeModel;
-		const available = await modelRuntime.getAvailable();
+		if (activeModel) {
+			const known =
+				modelRuntime.getModel(activeModel.provider, activeModel.id) ??
+				available.find((m) => m.provider === activeModel.provider && m.id === activeModel.id);
+			if (!known) {
+				throw new Error(
+					`Active model "${activeModel.provider}/${activeModel.id}" is not registered in Pi's auth/models runtime (extension-only providers cannot be used by isolated swarm workers). Select a configured model or pass --model.`,
+				);
+			}
+			return known;
+		}
 		if (available.length > 0) return available[0];
 		throw new Error("No active or available Pi model found. Select a model with /model or pass --model.");
 	}
@@ -101,7 +138,6 @@ export async function resolveSwarmModel(
 		if (exact) return exact;
 	}
 
-	const available = await modelRuntime.getAvailable();
 	const lower = trimmed.toLowerCase();
 	const match =
 		available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower) ??
@@ -116,8 +152,6 @@ export async function resolveSwarmModel(
 
 /**
  * Snapshot a clean, forkable array of `FileEntry` values from a live or Scout `SessionManager`.
- * Strips any trailing assistant message with pending unresolved tool calls so forked sessions
- * always resume on a valid turn boundary.
  */
 export function snapshotBranchEntries(
 	sessionManager: ReadonlySessionManager,
@@ -129,58 +163,52 @@ export function snapshotBranchEntries(
 		: {
 				type: "session",
 				version: CURRENT_SESSION_VERSION,
-				id: `swarm-trunk-${Date.now()}`,
+				id: `swarm-trunk-${randomUUID()}`,
 				timestamp: new Date().toISOString(),
 				cwd: repoRoot,
 			};
 
-	const branch: SessionEntry[] = structuredClone(sessionManager.getBranch());
-	// If the live session ended mid-tool-call (for example when `fork_swarm` itself was invoked
-	// as a tool call inside the parent assistant turn!), trim the unfinished trailing assistant
-	// turn so every forked child begins cleanly from the last completed turn.
-	while (branch.length > 0) {
-		const last = branch[branch.length - 1];
-		if (last.type === "message" && last.message.role === "assistant") {
-			const hasPendingToolCall = Array.isArray(last.message.content)
-				? last.message.content.some((part) => part.type === "toolCall")
-				: false;
-			if (hasPendingToolCall) {
-				branch.pop();
-				continue;
-			}
-		}
-		break;
-	}
-
-	return [header, ...branch];
+	const rawBranch = sessionManager.getBranch();
+	const trimmed = trimToCompleteTurnBoundary(rawBranch);
+	return [header, ...structuredClone(trimmed)];
 }
 
-/** Check whether a live Pi session already has meaningful conversation context to fork directly. */
-export function hasSubstantialLiveContext(sessionManager: ReadonlySessionManager, repoRoot: string): boolean {
-	const entries = snapshotBranchEntries(sessionManager, repoRoot);
+/** Check whether a live Pi session already has meaningful conversation context WITHOUT cloning entries. */
+export function hasSubstantialLiveContext(sessionManager: ReadonlySessionManager): boolean {
+	const branch = sessionManager.getBranch();
 	let messageCount = 0;
-	for (const entry of entries) {
+	for (const entry of branch) {
 		if (entry.type === "message") {
 			if (entry.message.role === "user" || entry.message.role === "assistant") {
 				messageCount++;
+				if (messageCount >= 2) return true;
 			}
 		}
 	}
-	return messageCount >= 2;
+	return false;
+}
+
+/** Extract plain text blocks from an `AssistantMessage`. */
+function extractAssistantText(msg: AssistantMessage): string {
+	if (!Array.isArray(msg.content)) return "";
+	return msg.content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
+		.map((part) => part.text)
+		.join("\n")
+		.trim();
 }
 
 /**
  * Build an inline Pi extension that:
- * 1. Locks `<cwd>` in `systemPromptOptions` to `repoRoot` (identical across all worktrees).
- * 2. Enforces read-only tool guardrails on Scout and zero-tool guardrails on Judge while
- *    keeping the declared tool schema bit-identical for KV/prompt cache hits.
- * 3. Tracks edit activity so workers approaching their turn budget get a concise steering nudge.
+ * 1. Locks `<cwd>` in `systemPromptOptions` to `repoRoot` (uniform prompt prefix across sibling worktrees).
+ * 2. Enforces worktree containment on `edit` and `write` so workers CANNOT modify files outside `worktreeDir`
+ *    (even if an absolute `repoRoot/...` path appeared in a live planning conversation).
+ * 3. Blocks mutating tools on Scout and all tools on Judge / Meta-Prompter while keeping the 7-tool schema identical.
  */
 function createPrefixLockExtension(
 	repoRoot: string,
-	mode: "scout" | "worker" | "judge",
-	maxTurns: number,
-	state: { turns: number; hasEdited: boolean; hitTurnLimit: boolean },
+	worktreeDir: string,
+	mode: "scout" | "worker" | "judge" | "meta_prompt",
 ): ExtensionFactory {
 	return (pi) => {
 		pi.on("before_agent_start", (event) => {
@@ -194,6 +222,12 @@ function createPrefixLockExtension(
 					reason: "Judge phase is read-only text comparison. Do not call tools; output your verdict directly.",
 				};
 			}
+			if (mode === "meta_prompt") {
+				return {
+					block: true,
+					reason: "Meta-prompting is a text-only strategy rewrite. Do not call tools; output STRATEGY: directly.",
+				};
+			}
 			if (mode === "scout" && MUTATING_TOOLS.has(event.toolName)) {
 				return {
 					block: true,
@@ -201,24 +235,28 @@ function createPrefixLockExtension(
 						"Scout exploration trunk is read-only. Use read, grep, find, or ls, then summarize your findings.",
 				};
 			}
-			if (mode === "worker" && (event.toolName === "edit" || event.toolName === "write")) {
-				state.hasEdited = true;
+			// P0 Containment: block any `edit` or `write` targeting outside the isolated worktree
+			// (including absolute paths into the user's real checkout or symlink escapes).
+			if (mode === "worker" && WRITE_PATH_TOOLS.has(event.toolName)) {
+				const rawPath = (event.input as { path?: unknown } | undefined)?.path;
+				if (typeof rawPath === "string" && rawPath.trim().length > 0) {
+					const check = checkPathWithinWorktree(rawPath, worktreeDir);
+					if (!check.ok) {
+						return {
+							block: true,
+							reason: `Blocked ${event.toolName} targeting path outside isolated worktree ("${rawPath}"). Use paths relative to the repository root so edits stay inside your isolated worktree.`,
+						};
+					}
+				}
 			}
 			return undefined;
-		});
-
-		pi.on("turn_end", (_event, _ctx) => {
-			state.turns++;
-			if (state.turns >= maxTurns) {
-				state.hitTurnLimit = true;
-			}
 		});
 	};
 }
 
 /**
- * Run one isolated in-process Pi child session (Scout, Worker, or Judge), optionally forked
- * directly from a shared `TrunkSnapshot`.
+ * Run one isolated in-process Pi child session (Scout, Worker, Meta-Prompter, or Judge),
+ * optionally forked from a shared `TrunkSnapshot` with a UNIQUE child `sessionId`.
  */
 export async function runForkedPiSession(options: ChildRunOptions): Promise<ChildRunResult> {
 	const {
@@ -227,6 +265,7 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		modelRuntime,
 		model,
 		thinkingLevel,
+		projectTrusted = false,
 		mode,
 		prompt,
 		maxTurns,
@@ -242,19 +281,19 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 			usage: emptyUsage(),
 			fileEntries: [],
 			aborted: true,
+			hitTurnLimit: false,
 		};
 	}
 
 	const agentDir = getAgentDir();
-	const settingsManager = SettingsManager.inMemory({
-		compaction: { enabled: false },
-		retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000, maxDelayMs: 10_000 },
-	});
+	const settingsManager = SettingsManager.inMemory(
+		{
+			compaction: { enabled: false },
+			retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000, maxDelayMs: 10_000 },
+		},
+		{ projectTrusted },
+	);
 
-	const state = { turns: 0, hasEdited: false, hitTurnLimit: false };
-
-	// Load project context files (AGENTS.md) from canonical `repoRoot` and disable external
-	// extensions so child workers never recursively load pi-fork-swarm or mutate the prefix.
 	const resourceLoader = new DefaultResourceLoader({
 		cwd: repoRoot,
 		agentDir,
@@ -262,13 +301,23 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		noExtensions: true,
 		noPromptTemplates: true,
 		noThemes: true,
-		extensionFactories: [createPrefixLockExtension(repoRoot, mode, maxTurns, state)],
+		extensionFactories: [createPrefixLockExtension(repoRoot, worktreeDir, mode)],
 	});
 	await resourceLoader.reload();
 
-	const sessionManager = trunk
-		? SessionManager.inMemory(repoRoot, undefined, structuredClone(trunk.fileEntries))
-		: SessionManager.inMemory(repoRoot);
+	// Always mint a UNIQUE child `header.id` so disposing one forked worker NEVER runs
+	// `cleanupSessionResources(sessionId)` against another concurrent worker or the live parent!
+	let sessionManager: SessionManager;
+	if (trunk && trunk.fileEntries.length > 0) {
+		const cloned = structuredClone(trunk.fileEntries);
+		if (cloned[0] && cloned[0].type === "session") {
+			cloned[0].id = `swarm-${mode}-${randomUUID()}`;
+			cloned[0].cwd = repoRoot;
+		}
+		sessionManager = SessionManager.inMemory(repoRoot, undefined, cloned);
+	} else {
+		sessionManager = SessionManager.inMemory(repoRoot);
+	}
 
 	const { session } = await createAgentSession({
 		cwd: worktreeDir,
@@ -284,9 +333,13 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 
 	const usage = emptyUsage();
 	let aborted = false;
-	let errorMsg: string | undefined;
+	let hitTurnLimit = false;
+	let hasEdited = false;
 	let steeredForBudget = false;
+	let errorMsg: string | undefined;
 	let lastTool: string | undefined;
+	// Capture ONLY fresh assistant text produced during THIS invocation (never stale Scout text!).
+	let freshAssistantText = "";
 
 	const onAbort = () => {
 		aborted = true;
@@ -298,6 +351,14 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		if (event.type === "tool_execution_start") {
 			lastTool = event.toolName;
 			onProgress?.({ turns: usage.turns, lastTool });
+		} else if (event.type === "tool_execution_end") {
+			if (
+				mode === "worker" &&
+				!event.isError &&
+				(event.toolName === "edit" || event.toolName === "write")
+			) {
+				hasEdited = true;
+			}
 		} else if (event.type === "message_end" && event.message.role === "assistant") {
 			const msg = event.message as AssistantMessage;
 			usage.turns++;
@@ -308,13 +369,18 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 				usage.cacheWrite += msg.usage.cacheWrite ?? 0;
 				usage.cost += msg.usage.cost?.total ?? 0;
 			}
-			if (msg.stopReason === "error" && msg.errorMessage) {
-				errorMsg = msg.errorMessage;
+			if (msg.stopReason === "error") {
+				errorMsg = msg.errorMessage || "Provider returned error stopReason";
+			} else if (msg.stopReason === "aborted") {
+				if (!hitTurnLimit) aborted = true;
+			} else {
+				const txt = extractAssistantText(msg);
+				if (txt) freshAssistantText = txt;
 			}
 			onProgress?.({ turns: usage.turns, lastTool });
 
-			// Gentle budget steering when 2 turns remain so workers commit their edit before hitting maxTurns.
-			if (!steeredForBudget && mode === "worker" && !state.hasEdited && usage.turns === maxTurns - 2) {
+			// Budget steering: nudge when 2 turns remain so the worker commits its edit before turn limit.
+			if (!steeredForBudget && mode === "worker" && !hasEdited && usage.turns === maxTurns - 2) {
 				steeredForBudget = true;
 				void session
 					.steer(
@@ -329,9 +395,12 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 					)
 					.catch(() => {});
 			}
-
-			if (usage.turns >= maxTurns) {
-				state.hitTurnLimit = true;
+		} else if (event.type === "turn_end") {
+			// Enforce maxTurns AFTER the turn's tool calls have finished executing (never before!).
+			// For single-turn tool-blocked modes (`judge` / `meta_prompt`), only stop if tools were attempted.
+			const hadToolResults = Array.isArray(event.toolResults) && event.toolResults.length > 0;
+			if (usage.turns >= maxTurns && hadToolResults) {
+				hitTurnLimit = true;
 				void session.abort().catch(() => {});
 			}
 		}
@@ -340,7 +409,7 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 	try {
 		await session.prompt(prompt);
 	} catch (err) {
-		if (!aborted && !state.hitTurnLimit) {
+		if (!aborted && !hitTurnLimit) {
 			errorMsg = err instanceof Error ? err.message : String(err);
 		}
 	} finally {
@@ -348,16 +417,16 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		signal?.removeEventListener("abort", onAbort);
 	}
 
-	const finalText = session.getLastAssistantText() ?? "";
-	const fileEntries = snapshotBranchEntries(session.sessionManager, repoRoot);
+	const fileEntries = mode === "scout" ? snapshotBranchEntries(session.sessionManager, repoRoot) : [];
 	session.dispose();
 
 	return {
-		finalText,
+		finalText: errorMsg ? "" : freshAssistantText,
 		turns: usage.turns,
 		usage,
 		fileEntries,
-		aborted,
+		aborted: aborted || Boolean(signal?.aborted),
+		hitTurnLimit,
 		error: errorMsg,
 	};
 }

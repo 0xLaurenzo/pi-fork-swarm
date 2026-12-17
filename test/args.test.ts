@@ -10,32 +10,69 @@ test("tokenizeArgs handles single quotes, double quotes, and escapes", () => {
 	assert.deepEqual(tokenizeArgs(`--test echo\\ hi Fix\\ bug`), ["--test", "echo hi", "Fix bug"]);
 });
 
-test("parseSwarmArgs parses flags, overrides, and task text", () => {
+test("parseSwarmArgs parses CodeEvolve flags, presets, packs, and task text", () => {
 	const res = parseSwarmArgs(
-		`--branches 6 --rounds 2 --turns 20 --scout-turns 5 --test "npm test" --fresh --model anthropic/claude-sonnet-4-5 --thinking medium --apply Fix auth retry bug`,
+		`--preset perf --pack compact-v1 --branches 6 --rounds 3 --islands 2 --migrate 2 --k 4 --iota 2 --seed 42 --turns 20 --scout-turns 5 --check "cargo check" --test "cargo test" --bench "cargo bench" --bench-goal lower --constraint "no unsafe" --fresh --model anthropic/claude-sonnet-4-5 --thinking medium --apply Speed up parser`,
 	);
-	assert.equal(res.error, undefined);
-	assert.equal(res.help, undefined);
-	assert.ok(res.config);
+	assert.equal(res.kind, "run");
+	assert.equal(res.config.preset, "perf");
+	assert.equal(res.config.promptPack, "compact-v1");
 	assert.equal(res.config.branches, 6);
-	assert.equal(res.config.rounds, 2);
+	assert.equal(res.config.rounds, 3);
+	assert.equal(res.config.evolution.islands, 2);
+	assert.equal(res.config.evolution.migrationInterval, 2);
+	assert.equal(res.config.evolution.ancestorDepthK, 4);
+	assert.equal(res.config.evolution.inspirationCountIota, 2);
+	assert.equal(res.config.evolution.rngSeed, 42);
 	assert.equal(res.config.maxWorkerTurns, 20);
 	assert.equal(res.config.maxScoutTurns, 5);
-	assert.equal(res.config.testCommand, "npm test");
+	assert.equal(res.config.verification.checkCommand, "cargo check");
+	assert.equal(res.config.verification.testCommand, "cargo test");
+	assert.equal(res.config.verification.benchCommand, "cargo bench");
+	assert.equal(res.config.verification.benchGoal, "lower");
+	assert.deepEqual(res.config.constraints, ["no unsafe"]);
 	assert.equal(res.config.trunkMode, "scout");
 	assert.equal(res.config.modelOverride, "anthropic/claude-sonnet-4-5");
 	assert.equal(res.config.thinkingOverride, "medium");
 	assert.equal(res.config.autoApply, true);
-	assert.equal(res.config.task, "Fix auth retry bug");
+	assert.equal(res.config.task, "Speed up parser");
 });
 
-test("parseSwarmArgs supports --no-test, --live, --help, and rejects invalid flags", () => {
+test("parseSwarmArgs parses init, plan, prompts, plans subcommands and --plan flag", () => {
+	const initCmd = parseSwarmArgs("init --preset feature --force");
+	assert.equal(initCmd.kind, "init");
+	assert.equal(initCmd.preset, "feature");
+	assert.equal(initCmd.force, true);
+
+	const planCmd = parseSwarmArgs("plan --preset refactor --pack codeevolve-v1 Redesign storage layer");
+	assert.equal(planCmd.kind, "plan");
+	assert.equal(planCmd.preset, "refactor");
+	assert.equal(planCmd.promptPack, "codeevolve-v1");
+	assert.equal(planCmd.task, "Redesign storage layer");
+
+	const promptsCmd = parseSwarmArgs("prompts depthExploit --pack compact-v1 --preset perf");
+	assert.equal(promptsCmd.kind, "prompts");
+	assert.equal(promptsCmd.role, "depthExploit");
+	assert.equal(promptsCmd.promptPack, "compact-v1");
+	assert.equal(promptsCmd.preset, "perf");
+
+	const plansCmd = parseSwarmArgs("plans");
+	assert.equal(plansCmd.kind, "plans");
+
+	const runFromPlan = parseSwarmArgs("--plan my-feature --live");
+	assert.equal(runFromPlan.kind, "run");
+	assert.equal(runFromPlan.config.planPath, "my-feature");
+	assert.equal(runFromPlan.config.trunkMode, "live");
+});
+
+test("parseSwarmArgs supports --no-test, --help, and rejects invalid flags", () => {
 	assert.equal(parseSwarmArgs("").help, true);
 	assert.equal(parseSwarmArgs("--help").help, true);
 
 	const noTest = parseSwarmArgs("--no-test --live Compare 3 API shapes");
-	assert.equal(noTest.config?.testCommand, null);
-	assert.equal(noTest.config?.trunkMode, "live");
+	assert.equal(noTest.kind, "run");
+	assert.equal(noTest.config.testCommand, null);
+	assert.equal(noTest.config.trunkMode, "live");
 
 	const badBranches = parseSwarmArgs("--branches 99 Fix bug");
 	assert.match(badBranches.error ?? "", /between 1 and 8/);

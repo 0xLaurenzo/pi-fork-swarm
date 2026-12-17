@@ -6,16 +6,10 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { renderDiff } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text } from "@earendil-works/pi-tui";
 import { formatNiche } from "./archive.ts";
+import { formatDuration } from "./helpers.ts";
 import type { CandidateElite, SwarmProgressEvent, SwarmResult, TokenUsageSummary } from "./types.ts";
 
-export function formatDuration(ms: number): string {
-	if (ms < 1000) return `${ms}ms`;
-	const sec = ms / 1000;
-	if (sec < 60) return `${sec.toFixed(1)}s`;
-	const mins = Math.floor(sec / 60);
-	const rem = (sec % 60).toFixed(0).padStart(2, "0");
-	return `${mins}m${rem}s`;
-}
+export { formatDuration };
 
 export function formatTokens(count: number): string {
 	if (count < 1000) return String(count);
@@ -29,6 +23,7 @@ export function formatUsageLine(usage: TokenUsageSummary, cacheHitPct: number): 
 	if (usage.turns > 0) parts.push(`${usage.turns} turns`);
 	if (usage.input > 0) parts.push(`in:${formatTokens(usage.input)}`);
 	if (usage.cacheRead > 0) parts.push(`cached:${formatTokens(usage.cacheRead)} (${cacheHitPct}%)`);
+	if (usage.cacheWrite > 0) parts.push(`cacheW:${formatTokens(usage.cacheWrite)}`);
 	if (usage.output > 0) parts.push(`out:${formatTokens(usage.output)}`);
 	if (usage.cost > 0) parts.push(`$${usage.cost.toFixed(4)}`);
 	return parts.join(" · ");
@@ -48,34 +43,99 @@ export function buildProgressWidgetLines(event: SwarmProgressEvent): string[] {
 							? "●"
 							: "○";
 			const detail = w.lastTool ? ` (${w.lastTool})` : "";
-			lines.push(`  ${icon} ${w.id} [${w.label}] — turn ${w.turns}${detail}`);
+			lines.push(`  ${icon} ${w.id} [i${w.islandId} ${w.operator}: ${w.label}] — turn ${w.turns}${detail}`);
 		}
 	}
 	return lines;
 }
 
+function statusTagFor(c: CandidateElite): string {
+	if (c.gate.aborted) return "ABORTED";
+	if (!c.gate.executed) {
+		if (c.gate.checkExecuted) {
+			if (!c.gate.compiled) return "COMPILE FAIL";
+			return c.gate.benchExecuted && c.gate.benchMetric !== null
+				? `COMPILED bench=${c.gate.benchMetric}`
+				: "COMPILED";
+		}
+		return c.gate.benchExecuted && c.gate.benchMetric !== null
+			? `BENCH=${c.gate.benchMetric}`
+			: "EDITED";
+	}
+	if (c.gate.passed) {
+		return c.gate.benchExecuted && c.gate.benchMetric !== null
+			? `PASS bench=${c.gate.benchMetric}`
+			: "PASS";
+	}
+	return c.gate.compiled ? "FAIL" : "COMPILE FAIL";
+}
+
+function formatVerificationLabel(result: SwarmResult): string {
+	const parts: string[] = [];
+	if (result.checkCommand) parts.push(`check=\`${result.checkCommand}\``);
+	if (result.testCommand) parts.push(`test=\`${result.testCommand}\` (${result.passingCount} passing)`);
+	if (result.benchCommand) parts.push(`bench=\`${result.benchCommand}\``);
+	if (parts.length === 0) return "judge-only (no automated verification)";
+	return parts.join(" · ");
+}
+
 /** Build a concise Markdown summary suitable for LLM tool output or session custom messages. */
-export function formatSwarmMarkdownReport(result: SwarmResult, appliedCandidateId?: string): string {
+export function formatSwarmMarkdownReport(
+	result: SwarmResult,
+	appliedCandidateId?: string,
+	applyError?: string,
+): string {
 	const lines: string[] = [];
-	lines.push(`## Fork Swarm Result (${result.modelId})`);
+	lines.push(`## Fork Swarm Result (${result.modelId})${result.aborted ? " [CANCELLED]" : ""}`);
+	lines.push(
+		`- **Setup:** preset=\`${result.preset}\` · pack=\`${result.promptPack}\` · islands=${result.islandsUsed} · axes=${result.axesUsed.map((a) => `\`${a.id}\``).join(" × ")}`,
+	);
 	lines.push(
 		`- **Trunk:** \`${result.trunkSource}\`${result.trunkTurns > 0 ? ` (${result.trunkTurns} turns)` : ""} · **Workers:** ${result.workersTotal} across ${result.generationsRun} gen(s) · **Unique diffs:** ${result.uniqueCandidates} (${result.duplicatesSkipped} dupes skipped)`,
 	);
 	lines.push(
-		`- **Verification:** ${result.testCommand ? `\`${result.testCommand}\` (${result.passingCount} passing)` : "judge-only (no test command)"} · **Wall:** ${formatDuration(result.wallMs)} · **Usage:** ${formatUsageLine(result.totalUsage, result.cacheHitPct)}`,
+		`- **Verification:** ${formatVerificationLabel(result)} · **Wall:** ${formatDuration(result.wallMs)} · **Usage:** ${formatUsageLine(result.totalUsage, result.cacheHitPct)}`,
 	);
 
-	if (result.winner) {
+	if (result.aborted) {
+		lines.push("- **Status:** Cancelled before completion — no winner selected or auto-applied.");
+	} else if (result.winner) {
 		const w = result.winner;
-		const statusTag = w.gate.executed ? (w.gate.passed ? "PASS" : "FAIL") : "EDITED";
 		lines.push(
-			`- **Winner:** \`${w.id}\` (${statusTag}, op=\`${w.operator}\`, niche=\`${formatNiche(w.niche)}\`, ${w.churnLoc} LOC, files: ${w.filesTouched.join(", ")}) via \`${result.selectionMethod}\``,
+			`- **Winner:** \`${w.id}\` (${statusTagFor(w)}, fit=${w.fitness}, op=\`${w.operator}\`, niche=\`${formatNiche(w.niche)}\`, ${w.churnLoc} LOC, files: ${w.filesTouched.join(", ")}) via \`${result.selectionMethod}\`${result.winnerEligibleForAutoApply ? "" : " *(not eligible for auto-apply: mandatory gate failed)*"}`,
 		);
 		if (appliedCandidateId) {
 			lines.push(`- **Applied to working tree:** \`${appliedCandidateId}\``);
 		}
+		if (applyError) {
+			lines.push(`- **Apply error:** ${applyError}`);
+		}
 	} else {
 		lines.push("- **Winner:** none (no worker produced a usable diff)");
+	}
+
+	if (result.judgeError) {
+		lines.push(`- **Judge note:** ${result.judgeError}`);
+	}
+	if (result.tracePath) {
+		lines.push(`- **Run trace:** \`${result.tracePath}\``);
+	}
+	if (result.traceError) {
+		lines.push(`- **Trace warning:** failed to write trace (${result.traceError})`);
+	}
+
+	if (result.generationSummaries.length > 0) {
+		lines.push("", "### Generation Progression");
+		for (const g of result.generationSummaries) {
+			const ops = Object.entries(g.operatorsUsed)
+				.map(([op, n]) => `${op}:${n}`)
+				.join(", ");
+			const mig = g.migrationsExecuted > 0 ? ` · migrated=${g.migrationsExecuted}` : "";
+			const stall = g.stalled ? " · stalled" : "";
+			lines.push(
+				`- **Gen ${g.generation}:** best=${g.bestFitnessAfter} (${g.passingCount}/${g.uniqueCandidates} passing) · ops=[${ops}]${mig}${stall}`,
+			);
+		}
 	}
 
 	if (result.judgeReasoning) {
@@ -83,15 +143,22 @@ export function formatSwarmMarkdownReport(result: SwarmResult, appliedCandidateI
 	}
 
 	if (result.winner) {
-		lines.push("", `### Winning Diff (\`${result.winner.id}\`)`, "```diff", result.winner.diff.slice(0, 12_000), "```");
+		const maxPreview = 12_000;
+		const truncated = result.winner.diff.length > maxPreview;
+		lines.push(
+			"",
+			`### Winning Diff (\`${result.winner.id}\`${truncated ? ` — truncated to ${maxPreview} of ${result.winner.diff.length} chars` : ""})`,
+			"```diff",
+			result.winner.diff.slice(0, maxPreview),
+			"```",
+		);
 	}
 
 	if (result.alternatives.length > 0) {
 		lines.push("", "### Other Ranked Candidates");
 		for (const alt of result.alternatives.slice(0, 4)) {
-			const tag = alt.gate.executed ? (alt.gate.passed ? "PASS" : "FAIL") : "EDITED";
 			lines.push(
-				`- \`${alt.id}\` [${tag}] op=\`${alt.operator}\` niche=\`${formatNiche(alt.niche)}\` churn=${alt.churnLoc} LOC files=${alt.filesTouched.join(", ")}`,
+				`- \`${alt.id}\` [${statusTagFor(alt)}] fit=${alt.fitness} op=\`${alt.operator}\` niche=\`${formatNiche(alt.niche)}\` churn=${alt.churnLoc} LOC files=${alt.filesTouched.join(", ")}`,
 			);
 		}
 	}
@@ -102,8 +169,7 @@ export function formatSwarmMarkdownReport(result: SwarmResult, appliedCandidateI
 /** Format a candidate label for interactive `ctx.ui.select(...)` review. */
 export function formatCandidateChoice(c: CandidateElite, isWinner: boolean): string {
 	const star = isWinner ? "★ " : "  ";
-	const status = c.gate.executed ? (c.gate.passed ? "PASS" : "FAIL") : "EDITED";
-	return `${star}${c.id} [${status}] ${c.churnLoc} LOC (${c.filesTouched.length} file${c.filesTouched.length === 1 ? "" : "s"}, ${c.operator}, ${formatNiche(c.niche)})`;
+	return `${star}${c.id} [${statusTagFor(c)}] fit=${c.fitness} ${c.churnLoc} LOC (${c.filesTouched.length} file${c.filesTouched.length === 1 ? "" : "s"}, ${c.operator}, ${formatNiche(c.niche)})`;
 }
 
 /** Render a rich Pi TUI component for `fork_swarm` tool results. */
@@ -114,20 +180,33 @@ export function renderSwarmToolResult(
 	appliedCandidateId?: string,
 ): Container {
 	const container = new Container();
-	const headerIcon = result.winner ? theme.fg("success", "✓") : theme.fg("error", "✗");
+	const verifiedWin = Boolean(result.winner && !result.aborted && result.winnerEligibleForAutoApply);
+	const headerIcon = result.aborted
+		? theme.fg("warning", "■")
+		: verifiedWin
+			? theme.fg("success", "✓")
+			: result.winner
+				? theme.fg("warning", "!")
+				: theme.fg("error", "✗");
+
 	const headerText =
 		`${headerIcon} ` +
 		theme.fg("toolTitle", theme.bold("fork_swarm ")) +
-		theme.fg("muted", `${result.modelId} · ${formatDuration(result.wallMs)} · cache ${result.cacheHitPct}%`);
+		theme.fg(
+			"muted",
+			`${result.modelId} · ${result.preset}/${result.promptPack} · ${formatDuration(result.wallMs)} · cache ${result.cacheHitPct}%`,
+		);
 	container.addChild(new Text(headerText, 0, 0));
 
-	const summaryLine = result.winner
-		? theme.fg("accent", `winner: ${result.winner.id}`) +
-			theme.fg(
-				"dim",
-				` (${result.winner.churnLoc} LOC, ${result.winner.filesTouched.join(", ")}, ${result.passingCount}/${result.uniqueCandidates} passing${appliedCandidateId ? ", applied" : ""})`,
-			)
-		: theme.fg("warning", "No candidate diffs produced");
+	const summaryLine = result.aborted
+		? theme.fg("warning", "Cancelled before completion (no patch applied)")
+		: result.winner
+			? theme.fg(verifiedWin ? "accent" : "warning", `winner: ${result.winner.id}`) +
+				theme.fg(
+					"dim",
+					` (${statusTagFor(result.winner)}, fit=${result.winner.fitness}, ${result.winner.churnLoc} LOC, ${result.winner.filesTouched.join(", ")}, ${result.passingCount}/${result.uniqueCandidates} passing${appliedCandidateId ? ", applied" : ""})`,
+				)
+			: theme.fg("warning", "No candidate diffs produced");
 	container.addChild(new Text(summaryLine, 0, 0));
 
 	if (expanded && result.winner) {
