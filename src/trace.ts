@@ -13,7 +13,8 @@ import { slugifyPlanName } from "./config.ts";
 import type { SwarmConfig, SwarmResult } from "./types.ts";
 
 export interface SwarmRunTrace {
-	version: 2;
+	version: 3;
+	runId?: string;
 	timestamp: string;
 	task: string;
 	modelId: string;
@@ -97,6 +98,7 @@ export interface SwarmRunTrace {
 	}>;
 	judgeReasoning: string;
 	judgeError?: string;
+	diagnostics?: SwarmResult["diagnostics"];
 }
 
 export function writeSwarmRunTrace(
@@ -122,7 +124,8 @@ export function writeSwarmRunTrace(
 				: result.alternatives;
 
 	const trace: SwarmRunTrace = {
-		version: 2,
+		version: 3,
+		runId: result.runId,
 		timestamp: now.toISOString(),
 		task: result.task,
 		modelId: result.modelId,
@@ -206,6 +209,7 @@ export function writeSwarmRunTrace(
 		})),
 		judgeReasoning: result.judgeReasoning,
 		judgeError: result.judgeError,
+		...(result.diagnostics ? { diagnostics: result.diagnostics } : {}),
 	};
 
 	fs.writeFileSync(outPath, `${JSON.stringify(trace, null, 2)}\n`, "utf-8");

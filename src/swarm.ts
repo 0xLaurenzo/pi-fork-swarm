@@ -68,16 +68,24 @@ import {
 	type TrunkSnapshot,
 } from "./session-fork.ts";
 import { detectTestCommand, runVerificationGate } from "./test-gate.ts";
+import {
+	appendTelemetryEvent,
+	buildRunTelemetryEvent,
+	generateRunId,
+} from "./telemetry.ts";
 import { writeSwarmRunTrace } from "./trace.ts";
 import type {
 	CandidateElite,
 	GenerationSummary,
+	PhaseWallBreakdown,
 	SwarmConfig,
 	SwarmOperator,
 	SwarmProgressEvent,
 	SwarmResult,
+	SwarmRunDiagnostics,
 	TokenUsageSummary,
 	WorkerOutcome,
+	WorkerTelemetry,
 } from "./types.ts";
 import { type ManagedWorktree, WorktreePool } from "./worktree.ts";
 
@@ -201,12 +209,41 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 	const rng =
 		config.evolution.rngSeed !== undefined ? createSeededRng(config.evolution.rngSeed) : Math.random;
 
+	const runId = generateRunId();
 	const population = new IslandPopulation(islandsUsed);
 	const outcomes: WorkerOutcome[] = [];
 	const generationSummaries: GenerationSummary[] = [];
 	let totalUsage = emptyUsage();
 	let generationsRun = 0;
 	let aborted = Boolean(signal?.aborted);
+
+	// Diagnostics Logging v3 (Issue #12): per-phase wall time, usage, archive fill, and straggler tracking
+	const phaseWallMs: PhaseWallBreakdown = {
+		scoutMs: 0,
+		hypothesesMs: 0,
+		genWallMs: [],
+		verifyGateMs: 0,
+		classifierMs: 0,
+		crossTestMs: 0,
+		agenticRubricMs: 0,
+		judgeMs: 0,
+	};
+	const phaseUsage: SwarmRunDiagnostics["phaseUsage"] = {
+		scout: emptyUsage(),
+		hypotheses: emptyUsage(),
+		gen0: emptyUsage(),
+		gen1Plus: emptyUsage(),
+		classifier: emptyUsage(),
+		metaPrompt: emptyUsage(),
+		agenticRubric: emptyUsage(),
+		judge: emptyUsage(),
+	};
+	const occupiedCellsByGen: number[] = [];
+	const stragglerRatioByGen: number[] = [];
+	let rubricHitTurnLimit = false;
+	let crossTestStats: SwarmRunDiagnostics["crossTestStats"];
+	let finalistIds: string[] | undefined;
+	let blindMap: Record<string, string> | undefined;
 
 	try {
 		const worktrees = await pool.allocateSlots(config.branches, {
@@ -249,6 +286,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				focusPaths: config.focusPaths,
 			});
 
+			const scoutT0 = Date.now();
 			const scoutRes = await runForkedPiSession({
 				repoRoot,
 				worktreeDir: worktrees[0].dir,
@@ -267,6 +305,8 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					});
 				},
 			});
+			phaseWallMs.scoutMs += Date.now() - scoutT0;
+			phaseUsage.scout = addUsage(phaseUsage.scout, scoutRes.usage);
 			totalUsage = addUsage(totalUsage, scoutRes.usage);
 			if (scoutRes.aborted || signal?.aborted) {
 				aborted = true;
@@ -323,6 +363,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				trunk,
 				signal,
 			});
+			phaseUsage.metaPrompt = addUsage(phaseUsage.metaPrompt, metaRes.usage);
 			totalUsage = addUsage(totalUsage, metaRes.usage);
 			if (metaRes.aborted || signal?.aborted) {
 				aborted = true;
@@ -505,6 +546,16 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						};
 					}
 
+					const workerTelemetry: WorkerTelemetry = {
+						toolCounts: runRes.toolCounts ?? {},
+						bashMs: runRes.bashMs ?? 0,
+						fileToolMs: runRes.fileToolMs ?? 0,
+						preEditTurns: runRes.preEditTurns ?? runRes.turns,
+						hitTurnLimit: runRes.hitTurnLimit,
+						steeredForBudget: Boolean(runRes.steeredForBudget),
+					};
+
+					const gateT0 = Date.now();
 					const gate = await runVerificationGate(
 						wt.dir,
 						repoRoot,
@@ -513,6 +564,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						wt.buildDir,
 						wt.cargoTargetDir,
 					);
+					phaseWallMs.verifyGateMs += Date.now() - gateT0;
 					if (gate.aborted || signal?.aborted) {
 						workerStates[idx].status = "failed";
 						return {
@@ -591,6 +643,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 							error: runRes.error,
 							usage: runRes.usage,
 							wallMs: elite.wallMs,
+							telemetry: workerTelemetry,
 						},
 					};
 				} catch (err) {
@@ -613,7 +666,9 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				}
 			};
 
+			const genT0 = Date.now();
 			const settled = await Promise.allSettled(jobs.map((job, idx) => evaluateOneJob(job, idx)));
+			phaseWallMs.genWallMs.push(Date.now() - genT0);
 
 			// Phase B: Commit settled results in DETERMINISTIC slot order (`job.slot` ascending)
 			// so seeded experiments produce identical archives regardless of worker completion timing!
@@ -644,6 +699,8 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			for (const item of evaluated) {
 				if (item.aborted) aborted = true;
 				totalUsage = addUsage(totalUsage, item.outcome.usage);
+				if (gen === 0) phaseUsage.gen0 = addUsage(phaseUsage.gen0, item.outcome.usage);
+				else phaseUsage.gen1Plus = addUsage(phaseUsage.gen1Plus, item.outcome.usage);
 				operatorsUsed[item.job.operator] = (operatorsUsed[item.job.operator] ?? 0) + 1;
 
 				if (item.candidate && !item.aborted) {
@@ -669,6 +726,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 									archiveMode === "worker_self_place" && item.workerFileEntries && item.workerFileEntries.length > 0
 										? { ...trunk, fileEntries: item.workerFileEntries }
 										: trunk;
+								const clsT0 = Date.now();
 								const clsRes = await runForkedPiSession({
 									repoRoot,
 									worktreeDir: worktrees[0].dir,
@@ -682,6 +740,8 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 									trunk: clsTrunk,
 									signal,
 								});
+								phaseWallMs.classifierMs += Date.now() - clsT0;
+								phaseUsage.classifier = addUsage(phaseUsage.classifier, clsRes.usage);
 								totalUsage = addUsage(totalUsage, clsRes.usage);
 								if (clsRes.aborted || signal?.aborted) {
 									aborted = true;
@@ -750,6 +810,14 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			}
 
 			const globalBestAfter = population.bestFitness();
+			const workerWalls = genOutcomes.map((o) => o.wallMs).filter((w) => w > 0).sort((a, b) => a - b);
+			if (workerWalls.length > 0) {
+				const med = workerWalls[Math.floor(workerWalls.length / 2)];
+				const max = workerWalls[workerWalls.length - 1];
+				stragglerRatioByGen.push(med > 0 ? Number((max / med).toFixed(2)) : 1);
+			}
+			occupiedCellsByGen.push(new Set(population.allIndividuals.map((c) => c.niche.key)).size);
+
 			generationSummaries.push({
 				generation: gen,
 				operatorsUsed,
@@ -789,6 +857,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					: `Gen 0: partitioning ${config.branches} codebase-grounded hypotheses...`,
 			});
 			const hypPrompt = buildScoutHypothesesPrompt(config.task, requestedCount, config.constraints);
+			const hypT0 = Date.now();
 			const hypRes = await runForkedPiSession({
 				repoRoot,
 				worktreeDir: worktrees[0].dir,
@@ -802,6 +871,8 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				trunk,
 				signal,
 			});
+			phaseWallMs.hypothesesMs += Date.now() - hypT0;
+			phaseUsage.hypotheses = addUsage(phaseUsage.hypotheses, hypRes.usage);
 			totalUsage = addUsage(totalUsage, hypRes.usage);
 			if (hypRes.aborted || signal?.aborted) {
 				aborted = true;
@@ -1198,11 +1269,17 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					presentedFinalists.map((c, i) => [choiceLabels[i], c]),
 				);
 
+				finalistIds = presentedFinalists.map((c) => c.id);
+				if (isBlindJudge) {
+					blindMap = Object.fromEntries(presentedFinalists.map((c, i) => [choiceLabels[i], c.id]));
+				}
+
 				// J23: Run sibling Cross-Testing Tournament AND read-only Agentic Rubric Verifier in PARALLEL
 				// when >=2 worktrees exist (worktrees[0] is reset clean & dedicated to read-only rubric inspection;
 				// worktrees.slice(1) execute candidate patches & sibling tests with zero filesystem contention).
 				const runCrossTestPhase = async (crossWorktrees: typeof worktrees): Promise<string | undefined> => {
 					if (!useCrossTest || crossWorktrees.length === 0) return undefined;
+					const ctT0 = Date.now();
 					const tournament = await runCrossTestTournament({
 						finalists: presentedFinalists,
 						pool,
@@ -1211,11 +1288,31 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						verification: effectiveVerification,
 						signal,
 					});
+					phaseWallMs.crossTestMs += Date.now() - ctT0;
 					if (signal?.aborted) {
 						aborted = true;
 						return undefined;
 					}
 					if (tournament.pairsExecuted > 0) {
+						let compatibleRuns = 0;
+						let siblingFailures = 0;
+						let incompatibleRuns = 0;
+						for (const c of tournament.cells) {
+							if (c.outcome === "pass") compatibleRuns++;
+							else if (c.outcome === "test_fail") {
+								compatibleRuns++;
+								siblingFailures++;
+							} else if (c.outcome === "compile_incompatible" || c.outcome === "apply_conflict") {
+								incompatibleRuns++;
+							}
+						}
+						crossTestStats = {
+							uniqueSuites: tournament.uniqueSuites,
+							pairsExecuted: tournament.pairsExecuted,
+							compatibleRuns,
+							siblingFailures,
+							incompatibleRuns,
+						};
 						return formatCrossTestTournamentSummary(
 							tournament,
 							presentedFinalists.map((c) => c.id),
@@ -1230,6 +1327,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					rubricContext?: string;
 				}> => {
 					if (!useAgenticRubric) return { rubricTrunk: trunk };
+					const rubT0 = Date.now();
 					// Ensure worktrees[0] is clean at baseline HEAD so the verifier never reads a stale worker diff.
 					await pool.resetWorktree(worktrees[0]);
 					const rubricPrompt = buildAgenticRubricPrompt(config.task, preset, config.constraints);
@@ -1247,7 +1345,10 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						captureBranchEntries: true,
 						signal,
 					});
+					phaseWallMs.agenticRubricMs += Date.now() - rubT0;
+					phaseUsage.agenticRubric = addUsage(phaseUsage.agenticRubric, rubricRes.usage);
 					totalUsage = addUsage(totalUsage, rubricRes.usage);
+					if (rubricRes.hitTurnLimit) rubricHitTurnLimit = true;
 					if (rubricRes.aborted || signal?.aborted) {
 						aborted = true;
 						return { rubricTrunk: trunk };
@@ -1314,6 +1415,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						...(rubricContext ? { rubricContext } : {}),
 					});
 
+					const judgeT0 = Date.now();
 					const judgeRes = await runForkedPiSession({
 						repoRoot,
 						worktreeDir: worktrees[0].dir,
@@ -1327,6 +1429,8 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						trunk: rubricTrunk,
 						signal,
 					});
+					phaseWallMs.judgeMs += Date.now() - judgeT0;
+					phaseUsage.judge = addUsage(phaseUsage.judge, judgeRes.usage);
 					totalUsage = addUsage(totalUsage, judgeRes.usage);
 
 					if (judgeRes.aborted || signal?.aborted) {
@@ -1362,7 +1466,24 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			.filter((c) => !winner || c.id !== winner.id)
 			.sort((a, b) => b.fitness - a.fitness || a.id.localeCompare(b.id));
 
+		const diagnostics: SwarmRunDiagnostics = {
+			roleModels: {
+				coordinator: coordModelId,
+				worker: workerModelId,
+				judge: judgeModelId,
+			},
+			phaseWallMs,
+			phaseUsage,
+			occupiedCellsByGen,
+			stragglerRatioByGen,
+			rubricHitTurnLimit,
+			...(crossTestStats ? { crossTestStats } : {}),
+			...(finalistIds ? { finalistIds } : {}),
+			...(blindMap ? { blindMap } : {}),
+		};
+
 		const result: SwarmResult = {
+			runId,
 			task: config.task,
 			repoRoot,
 			baselineHeadCommit: pool.headCommit,
@@ -1396,6 +1517,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			cacheHitPct: computeCacheHitPct(totalUsage),
 			wallMs: Date.now() - startedAt,
 			aborted,
+			diagnostics,
 		};
 
 		if (config.saveTrace) {
@@ -1403,6 +1525,12 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				result.tracePath = writeSwarmRunTrace(repoRoot, config.traceDir, config, result);
 			} catch (err) {
 				result.traceError = err instanceof Error ? err.message : String(err);
+			}
+			try {
+				const runEv = buildRunTelemetryEvent(config, result);
+				result.telemetryPath = appendTelemetryEvent(repoRoot, runEv);
+			} catch {
+				// Telemetry logging is best-effort and must never fail a completed swarm run.
 			}
 		}
 

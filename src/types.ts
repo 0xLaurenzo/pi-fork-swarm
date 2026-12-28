@@ -192,6 +192,10 @@ export interface RepoSwarmConfig {
 	trace?: {
 		enabled?: boolean;
 		dir?: string;
+		/** Optional JSONL telemetry log path (default `.pi/swarm-telemetry.jsonl`). */
+		telemetryPath?: string;
+		/** Optional outcome provider for `/swarm stats --sync` (`"git_local"` or `"github"`). */
+		outcomeProvider?: "git_local" | "github";
 	};
 }
 
@@ -320,6 +324,57 @@ export interface CandidateElite {
 	wallMs: number;
 }
 
+export interface WorkerTelemetry {
+	toolCounts: Record<string, number>;
+	bashMs: number;
+	fileToolMs: number;
+	preEditTurns: number;
+	hitTurnLimit: boolean;
+	steeredForBudget: boolean;
+}
+
+export interface PhaseWallBreakdown {
+	scoutMs: number;
+	hypothesesMs: number;
+	genWallMs: number[];
+	verifyGateMs: number;
+	classifierMs: number;
+	crossTestMs: number;
+	agenticRubricMs: number;
+	judgeMs: number;
+}
+
+export interface SwarmRunDiagnostics {
+	roleModels: {
+		coordinator: string;
+		worker: string;
+		judge: string;
+	};
+	phaseWallMs: PhaseWallBreakdown;
+	phaseUsage: {
+		scout: TokenUsageSummary;
+		hypotheses: TokenUsageSummary;
+		gen0: TokenUsageSummary;
+		gen1Plus: TokenUsageSummary;
+		classifier: TokenUsageSummary;
+		metaPrompt: TokenUsageSummary;
+		agenticRubric: TokenUsageSummary;
+		judge: TokenUsageSummary;
+	};
+	occupiedCellsByGen: number[];
+	stragglerRatioByGen: number[];
+	rubricHitTurnLimit: boolean;
+	crossTestStats?: {
+		uniqueSuites: number;
+		pairsExecuted: number;
+		compatibleRuns: number;
+		siblingFailures: number;
+		incompatibleRuns: number;
+	};
+	finalistIds?: string[];
+	blindMap?: Record<string, string>;
+}
+
 export interface WorkerOutcome {
 	id: string;
 	islandId: number;
@@ -340,6 +395,7 @@ export interface WorkerOutcome {
 	error?: string;
 	usage: TokenUsageSummary;
 	wallMs: number;
+	telemetry?: WorkerTelemetry;
 }
 
 export interface GenerationSummary {
@@ -369,6 +425,8 @@ export interface SwarmProgressEvent {
 }
 
 export interface SwarmResult {
+	/** Stable short run identifier (e.g. `swm_20261228_a9f3c1`) correlating telemetry, apply, and VCS outcomes. */
+	runId?: string;
 	task: string;
 	repoRoot: string;
 	baselineHeadCommit: string;
@@ -406,4 +464,6 @@ export interface SwarmResult {
 	aborted: boolean;
 	tracePath?: string;
 	traceError?: string;
+	telemetryPath?: string;
+	diagnostics?: SwarmRunDiagnostics;
 }

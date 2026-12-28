@@ -29,6 +29,7 @@ import {
 	saveRepoSwarmConfig,
 	stripUndefined,
 } from "./config.ts";
+import { syncPendingOutcomes } from "./outcome-providers.ts";
 import {
 	buildAndSaveSwarmPlan,
 	buildInteractivePlanKickoffPrompt,
@@ -44,6 +45,16 @@ import {
 	renderPromptPreview,
 } from "./prompts/index.ts";
 import { runForkSwarm } from "./swarm.ts";
+import {
+	appendTelemetryEvent,
+	computeTelemetryStats,
+	DEFAULT_TELEMETRY_REL_PATH,
+	formatTelemetryStatsMarkdown,
+	readTelemetryEvents,
+	type SwarmApplyTelemetryEvent,
+	type SwarmRunTelemetryEvent,
+	type TelemetryUserAction,
+} from "./telemetry.ts";
 import type {
 	AxisSpec,
 	CandidateElite,
@@ -458,6 +469,68 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 				return;
 			}
 
+			if (parsed.kind === "stats") {
+				try {
+					const repoRoot = await resolveGitRepoRoot(ctx.cwd);
+					const repoCfg = loadRepoSwarmConfig(repoRoot).config;
+					const telemetryPath = repoCfg?.trace?.telemetryPath ?? DEFAULT_TELEMETRY_REL_PATH;
+					let syncNote = "";
+					if (parsed.sync) {
+						const providerName = parsed.provider ?? repoCfg?.trace?.outcomeProvider ?? "git_local";
+						const syncRes = await syncPendingOutcomes({
+							repoRoot,
+							providerName,
+							telemetryPath,
+						});
+						syncNote = `_Synced ${syncRes.synced.length}/${syncRes.pendingCount} pending run(s) via \`${syncRes.providerName}\`._\n\n`;
+					}
+					const events = readTelemetryEvents(repoRoot, telemetryPath);
+					const stats = computeTelemetryStats(events, parsed.limit);
+					pi.sendMessage({
+						customType: "pi-fork-swarm-stats",
+						content: `${syncNote}${formatTelemetryStatsMarkdown(stats)}`,
+						display: true,
+					});
+				} catch (err) {
+					ctx.ui.notify(`Could not load swarm stats: ${err instanceof Error ? err.message : String(err)}`, "error");
+				}
+				return;
+			}
+
+			if (parsed.kind === "rate") {
+				try {
+					const repoRoot = await resolveGitRepoRoot(ctx.cwd);
+					const repoCfg = loadRepoSwarmConfig(repoRoot).config;
+					const telemetryPath = repoCfg?.trace?.telemetryPath ?? DEFAULT_TELEMETRY_REL_PATH;
+					const events = readTelemetryEvents(repoRoot, telemetryPath);
+					const runs = events.filter((e): e is SwarmRunTelemetryEvent => e.kind === "run");
+					const targetRunId = parsed.runId ?? runs[runs.length - 1]?.runId;
+					if (!targetRunId) {
+						ctx.ui.notify("No recorded swarm run found to rate yet.", "warning");
+						return;
+					}
+					appendTelemetryEvent(
+						repoRoot,
+						{
+							kind: "rate",
+							version: 3,
+							runId: targetRunId,
+							timestamp: new Date().toISOString(),
+							rating: parsed.rating,
+							...(parsed.note ? { note: parsed.note } : {}),
+						},
+						telemetryPath,
+					);
+					ctx.ui.notify(
+						`Recorded rating "${parsed.rating}" for run ${targetRunId}${parsed.note ? ` (${parsed.note})` : ""}.`,
+						"info",
+					);
+				} catch (err) {
+					ctx.ui.notify(`Could not save rating: ${err instanceof Error ? err.message : String(err)}`, "error");
+				}
+				return;
+			}
+
 			// `/swarm plan` -> Socratic back-and-forth in main Pi chat (queues as followUp if Pi is busy)
 			if (parsed.kind === "plan") {
 				try {
@@ -557,7 +630,9 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 				clearIndicators(ctx);
 
 				let appliedId: string | undefined;
+				let appliedCandidate: CandidateElite | undefined;
 				let applyError: string | undefined;
+				let userAction: TelemetryUserAction = result.aborted || controller.signal.aborted ? "aborted" : "skipped";
 				const ranked: CandidateElite[] = result.winner
 					? [result.winner, ...result.alternatives]
 					: [...result.alternatives];
@@ -571,6 +646,8 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 						const ap = await applyCandidatePatch(result.repoRoot, result.winner, result.baselineHeadCommit);
 						if (ap.ok) {
 							appliedId = result.winner.id;
+							appliedCandidate = result.winner;
+							userAction = "auto_applied";
 							ctx.ui.notify(`Applied verified winner ${result.winner.id} (${result.winner.churnLoc} LOC).`, "info");
 						} else {
 							applyError = ap.error;
@@ -593,12 +670,40 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 							const ap = await applyCandidatePatch(result.repoRoot, chosen, result.baselineHeadCommit);
 							if (ap.ok) {
 								appliedId = chosen.id;
+								appliedCandidate = chosen;
+								userAction = chosen.id === result.winner?.id ? "applied_winner" : "applied_alternative";
 								ctx.ui.notify(`Applied ${chosen.id} (${chosen.churnLoc} LOC) to working tree.`, "info");
 							} else {
 								applyError = ap.error;
 								ctx.ui.notify(`Could not apply ${chosen.id}: ${ap.error}`, "error");
 							}
 						}
+					}
+				}
+
+				if (effectiveConfig.saveTrace && result.runId) {
+					try {
+						const applyEvent: SwarmApplyTelemetryEvent = {
+							kind: "apply",
+							version: 3,
+							runId: result.runId,
+							timestamp: new Date().toISOString(),
+							userAction,
+							appliedCandidateId: appliedCandidate?.id ?? null,
+							appliedFingerprint: appliedCandidate?.fingerprint ?? null,
+							appliedChurnLoc: appliedCandidate?.churnLoc ?? null,
+							appliedFiles: appliedCandidate?.filesTouched ?? [],
+							userAgreedWithJudge: appliedCandidate
+								? appliedCandidate.id === result.winner?.id
+								: null,
+						};
+						appendTelemetryEvent(
+							result.repoRoot,
+							applyEvent,
+							repoCfgLoaded.config?.trace?.telemetryPath ?? DEFAULT_TELEMETRY_REL_PATH,
+						);
+					} catch {
+						// Best-effort telemetry logging
 					}
 				}
 
@@ -914,6 +1019,7 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 				recordSessionUsage(result);
 
 				let appliedCandidateId: string | undefined;
+				let appliedToolCandidate: CandidateElite | undefined;
 				let applyError: string | undefined;
 				if (!result.aborted && !controller.signal.aborted && effectiveConfig.autoApply && result.winner) {
 					if (!result.winnerEligibleForAutoApply) {
@@ -922,9 +1028,37 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 						const ap = await applyCandidatePatch(result.repoRoot, result.winner, result.baselineHeadCommit);
 						if (ap.ok) {
 							appliedCandidateId = result.winner.id;
+							appliedToolCandidate = result.winner;
 						} else {
 							applyError = ap.error;
 						}
+					}
+				}
+
+				if (effectiveConfig.saveTrace && result.runId) {
+					try {
+						appendTelemetryEvent(
+							result.repoRoot,
+							{
+								kind: "apply",
+								version: 3,
+								runId: result.runId,
+								timestamp: new Date().toISOString(),
+								userAction: result.aborted
+									? "aborted"
+									: appliedToolCandidate
+										? "auto_applied"
+										: "skipped",
+								appliedCandidateId: appliedToolCandidate?.id ?? null,
+								appliedFingerprint: appliedToolCandidate?.fingerprint ?? null,
+								appliedChurnLoc: appliedToolCandidate?.churnLoc ?? null,
+								appliedFiles: appliedToolCandidate?.filesTouched ?? [],
+								userAgreedWithJudge: appliedToolCandidate ? true : null,
+							},
+							repoCfgLoaded.config?.trace?.telemetryPath ?? DEFAULT_TELEMETRY_REL_PATH,
+						);
+					} catch {
+						// Best-effort telemetry logging
 					}
 				}
 

@@ -214,6 +214,25 @@ export function validateRepoSwarmConfig(raw: unknown): { ok: boolean; errors: st
 	if (cfg.focusPaths !== undefined && (!Array.isArray(cfg.focusPaths) || cfg.focusPaths.some((p) => typeof p !== "string"))) {
 		errors.push("focusPaths must be an array of strings.");
 	}
+	if (cfg.trace !== undefined) {
+		if (!cfg.trace || typeof cfg.trace !== "object" || Array.isArray(cfg.trace)) {
+			errors.push("trace must be an object.");
+		} else {
+			const t = cfg.trace as Record<string, unknown>;
+			if (t.enabled !== undefined && typeof t.enabled !== "boolean") {
+				errors.push("trace.enabled must be a boolean.");
+			}
+			if (t.dir !== undefined && (typeof t.dir !== "string" || !t.dir.trim())) {
+				errors.push("trace.dir must be a non-empty string.");
+			}
+			if (t.telemetryPath !== undefined && (typeof t.telemetryPath !== "string" || !t.telemetryPath.trim())) {
+				errors.push("trace.telemetryPath must be a non-empty string.");
+			}
+			if (t.outcomeProvider !== undefined && t.outcomeProvider !== "git_local" && t.outcomeProvider !== "github") {
+				errors.push(`trace.outcomeProvider must be "git_local" or "github" (got ${String(t.outcomeProvider)}).`);
+			}
+		}
+	}
 	return { ok: errors.length === 0, errors };
 }
 

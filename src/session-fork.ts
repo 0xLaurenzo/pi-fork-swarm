@@ -111,6 +111,11 @@ export interface ChildRunResult {
 	fileEntries: FileEntry[];
 	aborted: boolean;
 	hitTurnLimit: boolean;
+	steeredForBudget?: boolean;
+	toolCounts?: Record<string, number>;
+	bashMs?: number;
+	fileToolMs?: number;
+	preEditTurns?: number;
 	error?: string;
 }
 
@@ -433,9 +438,14 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 	let aborted = false;
 	let hitTurnLimit = false;
 	let hasEdited = false;
+	let preEditTurns = 0;
 	let steeredForBudget = false;
 	let errorMsg: string | undefined;
 	let lastTool: string | undefined;
+	const toolCounts: Record<string, number> = {};
+	const toolStartTimes = new Map<string, number>();
+	let bashMs = 0;
+	let fileToolMs = 0;
 	// Capture ONLY fresh assistant text produced during THIS invocation (never stale Scout text!).
 	let freshAssistantText = "";
 
@@ -448,14 +458,28 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 	const unsubscribe = session.subscribe((event) => {
 		if (event.type === "tool_execution_start") {
 			lastTool = event.toolName;
+			toolCounts[event.toolName] = (toolCounts[event.toolName] ?? 0) + 1;
+			const callKey = (event as { toolCallId?: string }).toolCallId ?? `${event.toolName}:${toolCounts[event.toolName]}`;
+			toolStartTimes.set(callKey, Date.now());
 			onProgress?.({ turns: usage.turns, lastTool });
 		} else if (event.type === "tool_execution_end") {
+			const callKey = (event as { toolCallId?: string }).toolCallId ?? `${event.toolName}:${toolCounts[event.toolName] ?? 1}`;
+			const startedAt = toolStartTimes.get(callKey);
+			if (startedAt !== undefined) {
+				const dt = Math.max(0, Date.now() - startedAt);
+				toolStartTimes.delete(callKey);
+				if (event.toolName === "bash") bashMs += dt;
+				else fileToolMs += dt;
+			}
 			if (
 				mode === "worker" &&
 				!event.isError &&
 				(event.toolName === "edit" || event.toolName === "write")
 			) {
-				hasEdited = true;
+				if (!hasEdited) {
+					hasEdited = true;
+					preEditTurns = usage.turns;
+				}
 			}
 		} else if (event.type === "message_end" && event.message.role === "assistant") {
 			const msg = event.message as AssistantMessage;
@@ -526,6 +550,11 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		fileEntries,
 		aborted: aborted || Boolean(signal?.aborted),
 		hitTurnLimit,
+		steeredForBudget,
+		toolCounts,
+		bashMs,
+		fileToolMs,
+		preEditTurns: hasEdited ? preEditTurns : usage.turns,
 		error: errorMsg,
 	};
 }

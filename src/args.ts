@@ -170,6 +170,24 @@ export type ParsedSwarmCommand =
 			error?: undefined;
 	  }
 	| {
+			kind: "stats";
+			sync: boolean;
+			provider?: "git_local" | "github";
+			limit?: number;
+			config?: undefined;
+			help?: undefined;
+			error?: undefined;
+	  }
+	| {
+			kind: "rate";
+			rating: "good" | "edited" | "reverted";
+			runId?: string;
+			note?: string;
+			config?: undefined;
+			help?: undefined;
+			error?: undefined;
+	  }
+	| {
 			kind: "run";
 			config: SwarmConfig;
 			explicitKeys: Set<string>;
@@ -243,6 +261,63 @@ export function parseSwarmArgs(
 
 	if (first === "plans") {
 		return { kind: "plans" };
+	}
+
+	if (first === "stats") {
+		let sync = false;
+		let provider: "git_local" | "github" | undefined;
+		let limit: number | undefined;
+		for (let i = 1; i < tokens.length; i++) {
+			const tok = tokens[i];
+			if (tok === "--help" || tok === "-h") return { kind: "help", help: true };
+			if (tok === "--sync") {
+				sync = true;
+				continue;
+			}
+			if (tok === "--provider") {
+				const val = tokens[++i];
+				if (val !== "git_local" && val !== "github") {
+					return { kind: "error", error: `Invalid --provider: ${val ?? "(missing)"}. Expected git_local or github.` };
+				}
+				provider = val;
+				continue;
+			}
+			if (tok === "--limit" || tok === "-n") {
+				const parsed = parseIntOption(tok, tokens[++i], 1, 1000);
+				if (parsed.error) return { kind: "error", error: parsed.error };
+				limit = parsed.value;
+				continue;
+			}
+			return { kind: "error", error: `Unknown flag for /swarm stats: ${tok}` };
+		}
+		return { kind: "stats", sync, provider, limit };
+	}
+
+	if (first === "rate") {
+		const rawRating = tokens[1];
+		if (rawRating !== "good" && rawRating !== "edited" && rawRating !== "reverted") {
+			return {
+				kind: "error",
+				error: "Usage: `/swarm rate <good|edited|reverted> [--run <runId>] [note]`.",
+			};
+		}
+		let runId: string | undefined;
+		const noteParts: string[] = [];
+		for (let i = 2; i < tokens.length; i++) {
+			const tok = tokens[i];
+			if (tok === "--run") {
+				runId = tokens[++i];
+				if (!runId) return { kind: "error", error: "Missing value for --run" };
+				continue;
+			}
+			noteParts.push(tok);
+		}
+		return {
+			kind: "rate",
+			rating: rawRating,
+			runId,
+			note: noteParts.length > 0 ? noteParts.join(" ") : undefined,
+		};
 	}
 
 	if (first === "prompts") {
@@ -567,11 +642,13 @@ export const SWARM_HELP_TEXT = [
 	"  /swarm init [--preset ...] [--force]        Scaffold `.pi/swarm.json` repo config",
 	"  /swarm prompts [role] [--pack ...]          Inspect isolated prompt packs & previews",
 	"  /swarm plans                                List saved plans in `.pi/swarm-plans/`",
+	"  /swarm stats [--sync] [--provider github]   Show chokepoint telemetry & sync VCS/CI outcomes",
+	"  /swarm rate <good|edited|reverted> [note]   Record follow-up rating for the latest swarm run",
 	"  /swarm cancel                               Cancel an in-progress swarm run",
 	"",
 	"Flags:",
 	"  -p, --preset bugfix|feature|refactor|perf   Task preset (default: bugfix)",
-	"      --pack <id>                             Prompt pack ID (default: codeevolve-v1)",
+	"      --pack <id>                             Prompt pack ID (default: swarm-v2)",
 	"  -b, --branches <1..8>                       Parallel forked workers per round (default: 4)",
 	"  -r, --rounds <0..8>                         Evolutionary rounds after Gen 0 (default: 2)",
 	"      --islands <1..4>                        Island count for ring migration (default: 1)",
