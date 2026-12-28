@@ -1329,7 +1329,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					if (!useAgenticRubric) return { rubricTrunk: trunk };
 					const rubT0 = Date.now();
 					// Ensure worktrees[0] is clean at baseline HEAD so the verifier never reads a stale worker diff.
-					await pool.resetWorktree(worktrees[0]);
+					await pool.resetSlot(worktrees[0]);
 					const rubricPrompt = buildAgenticRubricPrompt(config.task, preset, config.constraints);
 					const rubricRes = await runForkedPiSession({
 						repoRoot,
