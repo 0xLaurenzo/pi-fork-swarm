@@ -129,10 +129,13 @@ export function trimToCompleteTurnBoundary<T extends MinimalBranchEntry>(entries
 export function parseJudgeChoice(responseText: string, candidateIds: readonly string[]): string | null {
 	const lines = responseText.split("\n");
 	for (const line of lines.slice(0, 8)) {
-		const m = line.match(/^\s*(?:[*_`>\-\s]*)WINNER\s*:\s*`?([A-Za-z0-9_.-]+)`?/i);
+		const m = line.match(/^\s*(?:[*_`>\-\s]*)WINNER\s*:\s*`?([A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?)`?/i);
 		if (m) {
 			const picked = m[1].trim();
-			const exact = candidateIds.find((id) => id.toLowerCase() === picked.toLowerCase());
+			const norm = picked.replace(/\s+/g, "_").toLowerCase();
+			const exact = candidateIds.find(
+				(id) => id.toLowerCase() === picked.toLowerCase() || id.replace(/\s+/g, "_").toLowerCase() === norm,
+			);
 			if (exact) return exact;
 		}
 	}

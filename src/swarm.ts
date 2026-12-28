@@ -16,7 +16,7 @@
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
-import { getAgentDir, type ReadonlySessionManager } from "@earendil-works/pi-coding-agent";
+import { type FileEntry, getAgentDir, type ReadonlySessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	computeFitness,
 	createSeededRng,
@@ -26,8 +26,31 @@ import {
 	selectSeedSpecs,
 } from "./archive.ts";
 import { classifyNicheWithAxes, selectDefaultAxes } from "./axes.ts";
+import {
+	buildAdversarialCounterexamplePrompt,
+	buildAdversarialWorkerDirective,
+	buildAntiCollisionDirective,
+	buildDiagnosticTriangulationDirective,
+	buildExplicitGridTargetDirective,
+	buildHybridGen0Seeds,
+	buildScoutHypothesesPrompt,
+	enumerateGridCells,
+	parseScoutHypotheses,
+} from "./cell-fill.ts";
+import { formatCrossTestTournamentSummary, runCrossTestTournament } from "./cross-test.ts";
+import {
+	allocateBanditIslands,
+	buildNeutralClassifierPrompt,
+	buildProgressiveInitialAxes,
+	buildWorkerSelfPlacePrompt,
+	classifyUnstructuredNiche,
+	computeSlidingAxesFromGen0,
+	hasProductionFileEdit,
+	parseCellPlacement,
+} from "./dynamic-archive.ts";
 import { computeCacheHitPct, detectIslandStall, parseJudgeChoice } from "./helpers.ts";
 import {
+	buildAgenticRubricPrompt,
 	getPromptComponentIdMap,
 	getTaskPreset,
 	resolvePromptPack,
@@ -87,6 +110,7 @@ interface EvaluatedJobResult {
 	job: WorkerJob;
 	outcome: WorkerOutcome;
 	candidate?: CandidateElite;
+	workerFileEntries?: FileEntry[];
 	aborted: boolean;
 }
 
@@ -122,7 +146,19 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 	// Preflight model availability BEFORE creating temporary worktrees.
 	const modelRuntime = await createSwarmModelRuntime(getAgentDir(), signal);
 	const model = await resolveSwarmModel(modelRuntime, activeModel, config.modelOverride);
-	const modelId = `${model.provider}/${model.id}`;
+	const workerModel = config.workerModelOverride
+		? await resolveSwarmModel(modelRuntime, model, config.workerModelOverride)
+		: model;
+	const judgeModel = config.judgeModelOverride
+		? await resolveSwarmModel(modelRuntime, model, config.judgeModelOverride)
+		: model;
+	const coordModelId = `${model.provider}/${model.id}`;
+	const workerModelId = `${workerModel.provider}/${workerModel.id}`;
+	const judgeModelId = `${judgeModel.provider}/${judgeModel.id}`;
+	const modelId =
+		workerModelId === coordModelId && judgeModelId === coordModelId
+			? coordModelId
+			: `${coordModelId} (workers=${workerModelId}${judgeModelId !== coordModelId ? `, judge=${judgeModelId}` : ""})`;
 	const thinkingLevel = config.thinkingOverride ?? activeThinking;
 
 	const pool = await WorktreePool.create(cwd);
@@ -145,10 +181,22 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 
 	const totalEvals = config.branches * (config.rounds + 1);
 	const islandsUsed = Math.max(1, Math.min(config.evolution.islands, config.branches));
-	const axesUsed =
+	const baseAxesUsed =
 		config.evolution.axes && config.evolution.axes.length > 0
 			? config.evolution.axes
 			: selectDefaultAxes(preset, totalEvals, islandsUsed);
+
+	const archiveMode = config.evolution.archiveMode ?? "static";
+	const targetCells = config.evolution.targetCells ?? 4;
+	const islandScheduler = config.evolution.islandScheduler ?? "static";
+	const cellFillMode = config.evolution.cellFillMode ?? "none";
+	const enforceProdEdit = Boolean(config.evolution.enforceProdEditForBugfix) && preset.name === "bugfix";
+	const judgeFinalistsCount = config.evolution.judgeFinalists ?? 3;
+	let activeAxes = archiveMode === "progressive" ? buildProgressiveInitialAxes(baseAxesUsed) : baseAxesUsed;
+
+	const islandRewards = Array.from({ length: islandsUsed }, () => 0);
+	const islandPulls = Array.from({ length: islandsUsed }, () => 0);
+	let totalBanditPulls = 0;
 
 	const rng =
 		config.evolution.rngSeed !== undefined ? createSeededRng(config.evolution.rngSeed) : Math.random;
@@ -161,7 +209,9 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 	let aborted = Boolean(signal?.aborted);
 
 	try {
-		const worktrees = await pool.allocateSlots(config.branches);
+		const worktrees = await pool.allocateSlots(config.branches, {
+			cargoTargetSeedDir: effectiveVerification.cargoTargetSeedDir,
+		});
 
 		// ------------------------------------------------------------------
 		// Stage 0: Build Shared Exploration Trunk (Live Session or Scout)
@@ -368,17 +418,23 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						};
 					}
 
+					const workerEnvOverrides = wt.cargoTargetDir
+						? { CARGO_TARGET_DIR: wt.cargoTargetDir, CARGO_INCREMENTAL: "0" }
+						: undefined;
+
 					const runRes = await runForkedPiSession({
 						repoRoot,
 						worktreeDir: wt.dir,
 						modelRuntime,
-						model,
+						model: workerModel,
 						thinkingLevel,
 						projectTrusted,
 						mode: "worker",
 						prompt: job.prompt,
 						maxTurns: config.maxWorkerTurns,
 						trunk,
+						captureBranchEntries: archiveMode === "worker_self_place",
+						envOverrides: workerEnvOverrides,
 						signal,
 						onProgress: (p) => {
 							workerStates[idx].turns = p.turns;
@@ -455,6 +511,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						effectiveVerification,
 						signal,
 						wt.buildDir,
+						wt.cargoTargetDir,
 					);
 					if (gate.aborted || signal?.aborted) {
 						workerStates[idx].status = "failed";
@@ -474,8 +531,17 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						};
 					}
 
-					const niche = classifyNicheWithAxes({ diff, filesTouched, churnLoc }, axesUsed);
-					const fitness = computeFitness(gate, churnLoc, preset.fitnessWeights);
+					let effectiveGate = gate;
+					if (enforceProdEdit && !hasProductionFileEdit(filesTouched)) {
+						effectiveGate = {
+							...gate,
+							passed: false,
+							outputTail: `${gate.outputTail}\n[prod-edit-guard] Rejected test-only diff (0 production files modified).`.trim(),
+						};
+					}
+
+					const niche = classifyNicheWithAxes({ diff, filesTouched, churnLoc }, activeAxes);
+					const fitness = computeFitness(effectiveGate, churnLoc, preset.fitnessWeights, enforceProdEdit);
 
 					const elite: CandidateElite = {
 						id: job.id,
@@ -489,7 +555,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						fingerprint: fp,
 						filesTouched,
 						churnLoc,
-						gate,
+						gate: effectiveGate,
 						fitness,
 						niche,
 						summary: runRes.finalText.trim().slice(0, 600),
@@ -498,11 +564,11 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					};
 
 					const status: WorkerOutcome["status"] =
-						gate.executed && gate.passed
+						effectiveGate.executed && effectiveGate.passed
 							? "passed"
-							: !gate.compiled
+							: !effectiveGate.compiled
 								? "compile_failed"
-								: gate.executed || gate.checkExecuted
+								: effectiveGate.executed || effectiveGate.checkExecuted
 									? "compiled"
 									: "edited";
 
@@ -513,6 +579,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						job,
 						aborted: false,
 						candidate: elite,
+						workerFileEntries: archiveMode === "worker_self_place" ? runRes.fileEntries : undefined,
 						outcome: {
 							id: job.id,
 							islandId: job.islandId,
@@ -581,6 +648,50 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 
 				if (item.candidate && !item.aborted) {
 					const existingBefore = population.findByFingerprint(item.candidate.fingerprint);
+					const isDup = population.isDuplicateOnIsland(item.candidate.islandId, item.candidate.fingerprint);
+					if (!isDup) {
+						const islElites = population.island(item.candidate.islandId).elites();
+						if (archiveMode === "unstructured") {
+							const placed = classifyUnstructuredNiche(item.candidate, islElites, targetCells);
+							item.candidate.niche = placed.niche;
+						} else if (archiveMode === "semantic_classifier" || archiveMode === "worker_self_place") {
+							if (islElites.length === 0) {
+								item.candidate.niche = {
+									bins: [{ axisId: "semantic", binId: "cell_1" }],
+									key: "semantic=cell_1",
+								};
+							} else {
+								const clsPrompt =
+									archiveMode === "semantic_classifier"
+										? buildNeutralClassifierPrompt(config.task, islElites, item.candidate, targetCells)
+										: buildWorkerSelfPlacePrompt(islElites, item.candidate, targetCells);
+								const clsTrunk: TrunkSnapshot =
+									archiveMode === "worker_self_place" && item.workerFileEntries && item.workerFileEntries.length > 0
+										? { ...trunk, fileEntries: item.workerFileEntries }
+										: trunk;
+								const clsRes = await runForkedPiSession({
+									repoRoot,
+									worktreeDir: worktrees[0].dir,
+									modelRuntime,
+									model: archiveMode === "worker_self_place" ? workerModel : model,
+									thinkingLevel,
+									projectTrusted,
+									mode: "judge",
+									prompt: clsPrompt,
+									maxTurns: 1,
+									trunk: clsTrunk,
+									signal,
+								});
+								totalUsage = addUsage(totalUsage, clsRes.usage);
+								if (clsRes.aborted || signal?.aborted) {
+									aborted = true;
+								}
+								const parsed = parseCellPlacement(clsRes.finalText, islElites, item.candidate, targetCells);
+								item.candidate.niche = parsed.niche;
+							}
+						}
+					}
+
 					const inserted = population.insert(item.candidate);
 					if (!inserted) {
 						const dupeOutcome: WorkerOutcome = {
@@ -599,6 +710,28 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 
 				genOutcomes.push(item.outcome);
 				outcomes.push(item.outcome);
+			}
+
+			// MESB (Sliding Boundaries): recalibrate axis thresholds from Gen-0 empirical medians
+			if (gen === 0 && archiveMode === "sliding" && population.allCandidates.length >= 2) {
+				activeAxes = computeSlidingAxesFromGen0(population.allCandidates, baseAxesUsed);
+				population.rebinAll(activeAxes);
+				emitGenProgress(
+					`Gen 0: sliding boundaries recalibrated (${activeAxes.map((a) => `${a.id}`).join(", ")})`,
+				);
+			}
+
+			// Update AdaEvolve UCB1 bandit island rewards
+			if (islandScheduler === "bandit" && islandsUsed > 1) {
+				for (let islIdx = 0; islIdx < islandsUsed; islIdx++) {
+					const islCount = genOutcomes.filter((o) => o.islandId === islIdx).length;
+					if (islCount > 0) {
+						const delta = Math.max(0, population.island(islIdx).bestFitness() - islandBestBefore[islIdx]);
+						islandPulls[islIdx] += 1;
+						totalBanditPulls += 1;
+						islandRewards[islIdx] += delta > 0 ? Math.min(1, delta / 100) : 0;
+					}
+				}
 			}
 
 			// Compute per-island stall status
@@ -635,10 +768,71 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 		// Generation 0: Diverse Parallel Seed Branches across 1..M islands
 		// ------------------------------------------------------------------
 		const seedSource = config.seedDirectives?.length ? config.seedDirectives : preset.seedDirectives;
-		const seeds = selectSeedSpecs(config.branches, seedSource);
+		const fallbackSeeds = selectSeedSpecs(config.branches, seedSource);
+		let seeds = fallbackSeeds;
+
+		// G5 (`scout_hypotheses`) & G5+G4a (`hypotheses_anti_collision`):
+		// Coordinator enumerates mutually-exclusive repo-grounded hypotheses in 1 fork call.
+		let reserveHypotheses: SeedSpec[] = [];
+		if (
+			(cellFillMode === "scout_hypotheses" || cellFillMode === "hypotheses_anti_collision") &&
+			!aborted &&
+			!signal?.aborted
+		) {
+			const isHybrid = cellFillMode === "hypotheses_anti_collision";
+			// For hybrid G5+G4a: (branches - 1) Gen-0 hypotheses + 2 Gen-1+ reserves, leaving 1 worker completely unseeded.
+			const requestedCount = isHybrid ? Math.max(1, config.branches - 1) + 2 : config.branches;
+			onProgress?.({
+				phase: "trunk",
+				message: isHybrid
+					? `Gen 0: partitioning ${Math.max(0, config.branches - 1)} hypotheses (+2 reserves) + 1 unseeded worker...`
+					: `Gen 0: partitioning ${config.branches} codebase-grounded hypotheses...`,
+			});
+			const hypPrompt = buildScoutHypothesesPrompt(config.task, requestedCount, config.constraints);
+			const hypRes = await runForkedPiSession({
+				repoRoot,
+				worktreeDir: worktrees[0].dir,
+				modelRuntime,
+				model,
+				thinkingLevel,
+				projectTrusted,
+				mode: "meta_prompt",
+				prompt: hypPrompt,
+				maxTurns: 1,
+				trunk,
+				signal,
+			});
+			totalUsage = addUsage(totalUsage, hypRes.usage);
+			if (hypRes.aborted || signal?.aborted) {
+				aborted = true;
+			} else if (!hypRes.error && hypRes.finalText.trim()) {
+				const parsed = parseScoutHypotheses(hypRes.finalText, requestedCount, fallbackSeeds);
+				if (isHybrid) {
+					const split = buildHybridGen0Seeds(parsed, config.branches, fallbackSeeds);
+					seeds = split.gen0Seeds;
+					reserveHypotheses = split.reserveHypotheses;
+				} else {
+					seeds = parsed;
+				}
+			} else if (isHybrid) {
+				seeds = buildHybridGen0Seeds([], config.branches, fallbackSeeds).gen0Seeds;
+			}
+		}
 
 		const gen0Jobs: WorkerJob[] = seeds.map((sp, idx) => {
 			const islandId = idx % islandsUsed;
+			const basePrompt = promptPack.seed.render({
+				task: config.task,
+				preset,
+				seed: sp,
+				testCommand,
+				checkCommand,
+				constraints: config.constraints,
+			});
+			const gridNudge =
+				cellFillMode === "explicit_grid"
+					? buildExplicitGridTargetDirective(activeAxes, [], idx)
+					: "";
 			return {
 				slot: idx,
 				islandId,
@@ -648,15 +842,8 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				generation: 0,
 				operator: "seed",
 				parents: [],
-				strategyPrompt: sp.directive,
-				prompt: promptPack.seed.render({
-					task: config.task,
-					preset,
-					seed: sp,
-					testCommand,
-					checkCommand,
-					constraints: config.constraints,
-				}),
+				strategyPrompt: gridNudge ? `${sp.directive}\n${gridNudge}` : sp.directive,
+				prompt: gridNudge ? `${basePrompt}\n\n${gridNudge}` : basePrompt,
 			};
 		});
 
@@ -667,6 +854,17 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 		// ------------------------------------------------------------------
 		for (let gen = 1; gen <= config.rounds; gen++) {
 			if (aborted || signal?.aborted) break;
+
+			// Progressive cell resolution: expand coarse Gen 0–1 grid to full grid at Gen 2
+			if (archiveMode === "progressive" && gen === 2 && activeAxes.length < baseAxesUsed.length) {
+				activeAxes = baseAxesUsed;
+				population.rebinAll(activeAxes);
+				onProgress?.({
+					phase: "gen",
+					generation: gen,
+					message: `Gen ${gen}: progressive archive refined to ${activeAxes.length} axes`,
+				});
+			}
 
 			// Exact ring migration schedule: fires on `gen % migrationInterval === 0` (e.g. Gen 2 for T=2).
 			let migrationsExecuted = 0;
@@ -683,19 +881,68 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				});
 			}
 
+			// G6 (`adversarial_tests`): Synthesize concrete counterexamples targeting current passing elites
+			let adversarialDirective = "";
+			if (cellFillMode === "adversarial_tests" && population.allPassing.length > 0 && !aborted && !signal?.aborted) {
+				onProgress?.({
+					phase: "meta",
+					generation: gen,
+					message: `Gen ${gen}: generating adversarial edge-case counterexamples...`,
+				});
+				const topPassing = [...population.allPassing].sort((a, b) => b.fitness - a.fitness);
+				const advPrompt = buildAdversarialCounterexamplePrompt(config.task, topPassing, config.constraints);
+				const advRes = await runForkedPiSession({
+					repoRoot,
+					worktreeDir: worktrees[0].dir,
+					modelRuntime,
+					model,
+					thinkingLevel,
+					projectTrusted,
+					mode: "meta_prompt",
+					prompt: advPrompt,
+					maxTurns: 1,
+					trunk,
+					signal,
+				});
+				totalUsage = addUsage(totalUsage, advRes.usage);
+				if (advRes.aborted || signal?.aborted) {
+					aborted = true;
+					break;
+				}
+				if (!advRes.error && advRes.finalText.trim()) {
+					adversarialDirective = buildAdversarialWorkerDirective(advRes.finalText);
+				}
+			}
+
 			const isFinalRound = gen === config.rounds;
 			const jobs: WorkerJob[] = [];
 			const anyCompiled = population.allCandidates.some((c) => c.gate.compiled);
 			const allowMetaThisRound = config.evolution.stallMetaPrompt && (!isFinalRound || !anyCompiled);
 
-			// Track how many Meta-Prompting slots each stalled island has received this round
-			// so exploration targets stalled islands fairly instead of always slots 0..k.
+			// Track per-island slot allocations for Meta-Prompting and active Cell-Filling nudges
 			const metaCountByIsland = new Map<number, number>();
+			const cellFillCountByIsland = new Map<number, number>();
 			const nonMetaCountByIsland = new Map<number, number>();
+
+			const slotIslands =
+				islandScheduler === "bandit" && islandsUsed > 1
+					? allocateBanditIslands({
+							branches: config.branches,
+							islands: islandsUsed,
+							islandRewards,
+							islandPulls,
+							totalPulls: totalBanditPulls,
+						})
+					: Array.from({ length: config.branches }, (_, slot) => slot % islandsUsed);
+
+			const gridCellCapacity =
+				archiveMode === "static" || archiveMode === "sliding" || archiveMode === "progressive"
+					? Math.max(1, enumerateGridCells(activeAxes).length)
+					: Math.max(1, targetCells);
 
 			for (let slot = 0; slot < config.branches; slot++) {
 				if (aborted || signal?.aborted) break;
-				const islandId = slot % islandsUsed;
+				const islandId = slotIslands[slot];
 				const isl = population.island(islandId);
 				const sp = seeds[slot % seeds.length];
 
@@ -722,11 +969,72 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					continue;
 				}
 
+				const slotsForThisIsland = slotIslands.filter((x) => x === islandId).length;
+				const maxNudgeForIsland = Math.max(1, Math.floor(slotsForThisIsland / 2));
+				const cellFillUsedHere = cellFillCountByIsland.get(islandId) ?? 0;
+				const islElites = isl.elites();
+
+				// Active Cell-Filling Steering (G3, G4a, G4b, G5+G4a, G6) — allocates up to half the round's slots
+				// to clean-slate nudged exploration when empty cells exist (or adversarial counterexamples fire).
+				const emptyCellsHere = Math.max(0, gridCellCapacity - islElites.length);
+				const hybridAllowedThisRound = !isFinalRound || population.allPassing.length === 0;
+				const maxNudgeHere =
+					cellFillMode === "hypotheses_anti_collision"
+						? Math.min(maxNudgeForIsland, emptyCellsHere)
+						: maxNudgeForIsland;
+
+				if (cellFillUsedHere < maxNudgeHere) {
+					let nudgeDirective = "";
+					let nudgeTag = "";
+					if (cellFillMode === "adversarial_tests" && adversarialDirective) {
+						nudgeDirective = adversarialDirective;
+						nudgeTag = "adv";
+					} else if (emptyCellsHere > 0) {
+						if (cellFillMode === "explicit_grid") {
+							nudgeDirective = buildExplicitGridTargetDirective(activeAxes, islElites, slot + gen);
+							nudgeTag = "grid";
+						} else if (cellFillMode === "anti_collision") {
+							nudgeDirective = buildAntiCollisionDirective(islElites, 4);
+							nudgeTag = "anticoll";
+						} else if (cellFillMode === "hypotheses_anti_collision" && hybridAllowedThisRound) {
+							const reserve = reserveHypotheses.shift();
+							nudgeDirective = buildAntiCollisionDirective(islElites, 4, reserve);
+							nudgeTag = reserve ? `anticoll_${reserve.name.slice(0, 14)}` : "anticoll";
+						} else if (cellFillMode === "diagnostic_triangulation") {
+							nudgeDirective = buildDiagnosticTriangulationDirective(islElites, slot + gen);
+							nudgeTag = "triang";
+						}
+					}
+					if (nudgeDirective) {
+						cellFillCountByIsland.set(islandId, cellFillUsedHere + 1);
+						jobs.push({
+							slot,
+							islandId,
+							id: `g${gen}_i${islandId}_${nudgeTag}_${slot + 1}`,
+							branchName: nudgeTag,
+							label: `CellFill(${nudgeTag}) #${slot + 1}`,
+							generation: gen,
+							operator: "meta_prompt",
+							parents: [],
+							strategyPrompt: nudgeDirective.slice(0, 800),
+							baseDiff: undefined,
+							prompt: promptPack.metaPromptExec.render({
+								task: config.task,
+								preset,
+								generation: gen,
+								mutatedPrompt: nudgeDirective,
+								testCommand,
+								checkCommand,
+								constraints: config.constraints,
+							}),
+						});
+						continue;
+					}
+				}
+
 				const islStalled = prevStall.stalledIslands.has(islandId);
 				const metaUsedHere = metaCountByIsland.get(islandId) ?? 0;
-				// Give each stalled island at least 1 Meta-Prompting slot (up to half of its slots).
-				const slotsForThisIsland = Math.ceil((config.branches - islandId) / islandsUsed);
-				const maxMetaForIsland = Math.max(1, Math.floor(slotsForThisIsland / 2));
+				const maxMetaForIsland = maxNudgeForIsland;
 
 				if (allowMetaThisRound && islStalled && metaUsedHere < maxMetaForIsland) {
 					metaCountByIsland.set(islandId, metaUsedHere + 1);
@@ -855,7 +1163,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 		// ------------------------------------------------------------------
 		if (signal?.aborted) aborted = true;
 
-		const finalists = population.topForSelection(3);
+		const finalists = population.topForSelection(judgeFinalistsCount);
 		let winner: CandidateElite | null = null;
 		let selectionMethod: SwarmResult["selectionMethod"] = "none";
 		let judgeReasoning = "";
@@ -866,49 +1174,182 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				winner = finalists[0];
 				selectionMethod = "sole_elite";
 			} else if (finalists.length >= 2) {
-				onProgress?.({
-					phase: "judge",
-					message: `Judging top ${finalists.length} candidate implementations...`,
-				});
-				const idList = finalists.map((c) => c.id);
-				const judgePrompt = promptPack.judge.render({
-					task: config.task,
-					preset,
-					candidates: finalists,
-					constraints: config.constraints,
-				});
+				const isBlindJudge = promptPack.judge.id === "judge.blind_tournament.v1";
+				const useCrossTest = Boolean(config.evolution.crossTestJudge) && Boolean(effectiveVerification.testCommand);
+				const useAgenticRubric = Boolean(config.evolution.agenticRubricJudge);
+				const rubricTurns = Math.max(1, Math.min(12, config.evolution.agenticRubricTurns ?? 5));
 
-				const judgeRes = await runForkedPiSession({
-					repoRoot,
-					worktreeDir: worktrees[0].dir,
-					modelRuntime,
-					model,
-					thinkingLevel,
-					projectTrusted,
-					mode: "judge",
-					prompt: judgePrompt,
-					maxTurns: 1,
-					trunk,
-					signal,
-				});
-				totalUsage = addUsage(totalUsage, judgeRes.usage);
+				// Deterministically shuffle finalist presentation order for blind judging (de-anchoring).
+				const presentedFinalists = [...finalists];
+				if (isBlindJudge) {
+					for (let i = presentedFinalists.length - 1; i > 0; i--) {
+						const j = Math.floor(rng() * (i + 1));
+						[presentedFinalists[i], presentedFinalists[j]] = [presentedFinalists[j], presentedFinalists[i]];
+					}
+				}
 
-				if (judgeRes.aborted || signal?.aborted) {
-					aborted = true;
-				} else if (judgeRes.error || !judgeRes.finalText.trim()) {
-					judgeError = judgeRes.error ?? "Judge produced empty response";
-					winner = finalists[0];
-					selectionMethod = "top_fitness";
-				} else {
-					judgeReasoning = judgeRes.finalText.trim();
-					const chosenId = parseJudgeChoice(judgeReasoning, idList);
-					if (chosenId) {
-						winner = finalists.find((c) => c.id === chosenId) ?? finalists[0];
-						selectionMethod = "judge";
+				const choiceLabels = isBlindJudge
+					? presentedFinalists.map((_, i) => `Candidate_${String.fromCharCode(65 + i)}`)
+					: presentedFinalists.map((c) => c.id);
+				const labelById = new Map<string, string>(
+					presentedFinalists.map((c, i) => [c.id, choiceLabels[i]]),
+				);
+				const candidateByChoiceLabel = new Map<string, CandidateElite>(
+					presentedFinalists.map((c, i) => [choiceLabels[i], c]),
+				);
+
+				// J23: Run sibling Cross-Testing Tournament AND read-only Agentic Rubric Verifier in PARALLEL
+				// when >=2 worktrees exist (worktrees[0] is reset clean & dedicated to read-only rubric inspection;
+				// worktrees.slice(1) execute candidate patches & sibling tests with zero filesystem contention).
+				const runCrossTestPhase = async (crossWorktrees: typeof worktrees): Promise<string | undefined> => {
+					if (!useCrossTest || crossWorktrees.length === 0) return undefined;
+					const tournament = await runCrossTestTournament({
+						finalists: presentedFinalists,
+						pool,
+						worktrees: crossWorktrees,
+						repoRoot,
+						verification: effectiveVerification,
+						signal,
+					});
+					if (signal?.aborted) {
+						aborted = true;
+						return undefined;
+					}
+					if (tournament.pairsExecuted > 0) {
+						return formatCrossTestTournamentSummary(
+							tournament,
+							presentedFinalists.map((c) => c.id),
+							labelById,
+						);
+					}
+					return undefined;
+				};
+
+				const runAgenticRubricPhase = async (): Promise<{
+					rubricTrunk: TrunkSnapshot;
+					rubricContext?: string;
+				}> => {
+					if (!useAgenticRubric) return { rubricTrunk: trunk };
+					// Ensure worktrees[0] is clean at baseline HEAD so the verifier never reads a stale worker diff.
+					await pool.resetWorktree(worktrees[0]);
+					const rubricPrompt = buildAgenticRubricPrompt(config.task, preset, config.constraints);
+					const rubricRes = await runForkedPiSession({
+						repoRoot,
+						worktreeDir: worktrees[0].dir,
+						modelRuntime,
+						model: judgeModel,
+						thinkingLevel,
+						projectTrusted,
+						mode: "scout",
+						prompt: rubricPrompt,
+						maxTurns: rubricTurns,
+						trunk,
+						captureBranchEntries: true,
+						signal,
+					});
+					totalUsage = addUsage(totalUsage, rubricRes.usage);
+					if (rubricRes.aborted || signal?.aborted) {
+						aborted = true;
+						return { rubricTrunk: trunk };
+					}
+					const nextTrunk: TrunkSnapshot =
+						!rubricRes.error && rubricRes.fileEntries.length > 0
+							? { ...trunk, fileEntries: rubricRes.fileEntries }
+							: trunk;
+					const rubricText = !rubricRes.error && rubricRes.finalText.trim() ? rubricRes.finalText.trim() : undefined;
+					return { rubricTrunk: nextTrunk, rubricContext: rubricText };
+				};
+
+				let crossTestSummary: string | undefined;
+				let rubricTrunk: TrunkSnapshot = trunk;
+				let rubricContext: string | undefined;
+
+				if (useCrossTest && useAgenticRubric) {
+					onProgress?.({
+						phase: "judge",
+						message: `J23 Judge: running cross-test tournament ∥ repo-grounded rubric verifier (${presentedFinalists.length} finalists)...`,
+					});
+					if (worktrees.length >= 2) {
+						const [ct, rub] = await Promise.all([
+							runCrossTestPhase(worktrees.slice(1)),
+							runAgenticRubricPhase(),
+						]);
+						crossTestSummary = ct;
+						rubricTrunk = rub.rubricTrunk;
+						rubricContext = rub.rubricContext;
 					} else {
-						judgeError = `Judge response did not contain a valid \`WINNER: <id>\` line; fell back to top fitness.`;
+						const rub = await runAgenticRubricPhase();
+						rubricTrunk = rub.rubricTrunk;
+						rubricContext = rub.rubricContext;
+						if (!aborted) crossTestSummary = await runCrossTestPhase(worktrees);
+					}
+				} else if (useCrossTest) {
+					onProgress?.({
+						phase: "judge",
+						message: `Cross-testing ${presentedFinalists.length} finalists across sibling test suites...`,
+					});
+					crossTestSummary = await runCrossTestPhase(worktrees);
+				} else if (useAgenticRubric) {
+					onProgress?.({
+						phase: "judge",
+						message: `Building repo-grounded verification rubric (${rubricTurns} read-only turns)...`,
+					});
+					const rub = await runAgenticRubricPhase();
+					rubricTrunk = rub.rubricTrunk;
+					rubricContext = rub.rubricContext;
+				}
+
+				if (!aborted) {
+					onProgress?.({
+						phase: "judge",
+						message: `Judging top ${presentedFinalists.length} candidate implementations${isBlindJudge ? " (blind)" : ""}${crossTestSummary ? " + cross-test" : ""}${rubricContext ? " + rubric" : ""}...`,
+					});
+					const judgePrompt = promptPack.judge.render({
+						task: config.task,
+						preset,
+						candidates: presentedFinalists,
+						constraints: config.constraints,
+						...(isBlindJudge ? { blindLabels: choiceLabels } : {}),
+						...(crossTestSummary ? { crossTestSummary } : {}),
+						...(rubricContext ? { rubricContext } : {}),
+					});
+
+					const judgeRes = await runForkedPiSession({
+						repoRoot,
+						worktreeDir: worktrees[0].dir,
+						modelRuntime,
+						model: judgeModel,
+						thinkingLevel,
+						projectTrusted,
+						mode: "judge",
+						prompt: judgePrompt,
+						maxTurns: 1,
+						trunk: rubricTrunk,
+						signal,
+					});
+					totalUsage = addUsage(totalUsage, judgeRes.usage);
+
+					if (judgeRes.aborted || signal?.aborted) {
+						aborted = true;
+					} else if (judgeRes.error || !judgeRes.finalText.trim()) {
+						judgeError = judgeRes.error ?? "Judge produced empty response";
 						winner = finalists[0];
 						selectionMethod = "top_fitness";
+					} else {
+						judgeReasoning = judgeRes.finalText.trim();
+						if (isBlindJudge) {
+							const legend = presentedFinalists.map((c, i) => `${choiceLabels[i]}=${c.id}`).join(", ");
+							judgeReasoning = `[Blind map: ${legend}]\n${crossTestSummary ? `${crossTestSummary}\n\n` : ""}${judgeReasoning}`;
+						}
+						const chosenLabel = parseJudgeChoice(judgeRes.finalText.trim(), choiceLabels);
+						if (chosenLabel && candidateByChoiceLabel.has(chosenLabel)) {
+							winner = candidateByChoiceLabel.get(chosenLabel)!;
+							selectionMethod = "judge";
+						} else {
+							judgeError = `Judge response did not contain a valid \`WINNER: <id>\` line; fell back to top fitness.`;
+							winner = finalists[0];
+							selectionMethod = "top_fitness";
+						}
 					}
 				}
 			}
@@ -936,7 +1377,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			checkCommand,
 			benchCommand,
 			islandsUsed,
-			axesUsed,
+			axesUsed: activeAxes,
 			generationsRun,
 			generationSummaries,
 			workersTotal: outcomes.length,

@@ -122,7 +122,12 @@ test("P0 #3 + P1 #8/#9: WorktreePool sanitizes GIT_* env, protects shared branch
 	assert.equal(sanitized.GIT_WORK_TREE, undefined);
 
 	const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-swarm-wt-hard-")));
-	const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf-8" });
+	const git = (...args: string[]) =>
+		execFileSync("git", args, {
+			cwd: repo,
+			encoding: "utf-8",
+			env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+		});
 	try {
 		git("init", "-b", "main");
 		git("config", "user.email", "test@example.com");
@@ -144,9 +149,10 @@ test("P0 #3 + P1 #8/#9: WorktreePool sanitizes GIT_* env, protects shared branch
 			assert.ok(extracted.diff.includes("hello"));
 
 			// Simulate a worker creating and checking out a branch in the worktree
-			execFileSync("git", ["checkout", "-b", "worker-temp"], { cwd: wt.dir });
+			const cleanGitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+			execFileSync("git", ["checkout", "-b", "worker-temp"], { cwd: wt.dir, env: cleanGitEnv });
 			fs.writeFileSync(path.join(wt.dir, "app.txt"), "mutated\n");
-			execFileSync("git", ["commit", "-am", "worker commit"], { cwd: wt.dir });
+			execFileSync("git", ["commit", "-am", "worker commit"], { cwd: wt.dir, env: cleanGitEnv });
 
 			// resetSlot MUST force-detach back to baseCommit and remove ignored files (`clean -fdx`)
 			const ok = await pool.resetSlot(wt);
@@ -353,9 +359,11 @@ test("P2 regressions: stalls, crossover closure, subsystem bins, bench-only fitn
 	// #31: Cache hit includes cacheWrite in denominator
 	assert.equal(computeCacheHitPct({ input: 10_000, cacheRead: 40_000, cacheWrite: 50_000 }), 40);
 
-	// #33 & #45: Preview preserves null testCommand; unknown override role throws
+	// #33 & #45: Preview preserves null testCommand (both default swarm-v2 and codeevolve-v1); unknown override role throws
 	const previewNull = renderPromptPreview({ role: "scout", task: "Design API", testCommand: null });
-	assert.match(previewNull, /judge-only/);
+	assert.match(previewNull, /Test: none/);
+	const previewNullLegacy = renderPromptPreview({ role: "scout", task: "Design API", packId: "codeevolve-v1", testCommand: null });
+	assert.match(previewNullLegacy, /judge-only/);
 	assert.throws(() => resolvePromptPack("codeevolve-v1", { depthExplot: "depth_exploit.compact.v1" } as any), /Unknown prompt component role override/);
 
 	// #37: Kickoff includes requested --pack

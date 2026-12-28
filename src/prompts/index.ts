@@ -14,6 +14,7 @@ import {
 	CROSSOVER_COMPACT_V1,
 	DEPTH_EXPLOIT_CODEEVOLVE_V1,
 	DEPTH_EXPLOIT_COMPACT_V1,
+	JUDGE_BLIND_TOURNAMENT_V1,
 	JUDGE_CODEEVOLVE_V1,
 	META_PROMPT_EXEC_CODEEVOLVE_V1,
 	META_PROMPT_GEN_CODEEVOLVE_V1,
@@ -29,7 +30,7 @@ export { getTaskPreset, TASK_PRESETS, VALID_PRESET_NAMES };
 export * from "./components.ts";
 export * from "./types.ts";
 
-export const DEFAULT_PROMPT_PACK_ID = "codeevolve-v1";
+export const DEFAULT_PROMPT_PACK_ID = "swarm-v2";
 
 export const VALID_PROMPT_ROLES: readonly PromptRole[] = [
 	"scout",
@@ -44,6 +45,18 @@ export const VALID_PROMPT_ROLES: readonly PromptRole[] = [
 const VALID_ROLE_SET = new Set<string>(VALID_PROMPT_ROLES);
 
 export const PROMPT_PACKS: Record<string, ResolvedPromptPack> = {
+	"swarm-v2": {
+		id: "swarm-v2",
+		description:
+			"Empirically validated production pack: token-lean compact-v1 worker prompts + blind de-anchored tournament/rubric judge (J23).",
+		scout: SCOUT_COMPACT_V1,
+		seed: SEED_COMPACT_V1,
+		metaPromptGen: META_PROMPT_GEN_CODEEVOLVE_V1,
+		metaPromptExec: META_PROMPT_EXEC_CODEEVOLVE_V1,
+		depthExploit: DEPTH_EXPLOIT_COMPACT_V1,
+		inspirationCrossover: CROSSOVER_COMPACT_V1,
+		judge: JUDGE_BLIND_TOURNAMENT_V1,
+	},
 	"codeevolve-v1": {
 		id: "codeevolve-v1",
 		description:

@@ -33,7 +33,16 @@ export const DEFAULT_EVOLUTION_CONFIG: EvolutionConfig = {
 	migrationCount: 1,
 	ancestorDepthK: 3,
 	inspirationCountIota: 2,
-	stallMetaPrompt: true,
+	stallMetaPrompt: false,
+	archiveMode: "semantic_classifier",
+	targetCells: 4,
+	islandScheduler: "bandit",
+	cellFillMode: "hypotheses_anti_collision",
+	enforceProdEditForBugfix: true,
+	judgeFinalists: 5,
+	crossTestJudge: true,
+	agenticRubricJudge: true,
+	agenticRubricTurns: 5,
 	axes: undefined,
 	rngSeed: undefined,
 };
@@ -90,6 +99,25 @@ function validateBenchRegex(errors: string[], regexStr: unknown, label: string):
 	}
 }
 
+const VALID_ARCHIVE_MODES = new Set([
+	"static",
+	"sliding",
+	"progressive",
+	"unstructured",
+	"semantic_classifier",
+	"worker_self_place",
+]);
+const VALID_ISLAND_SCHEDULERS = new Set(["static", "bandit"]);
+const VALID_CELL_FILL_MODES = new Set([
+	"none",
+	"explicit_grid",
+	"anti_collision",
+	"diagnostic_triangulation",
+	"scout_hypotheses",
+	"hypotheses_anti_collision",
+	"adversarial_tests",
+]);
+
 function validateEvolutionFields(errors: string[], evo: Record<string, unknown>, prefix: string): void {
 	validateIntBound(errors, `${prefix}.branches`, evo.branches, 1, 8);
 	validateIntBound(errors, `${prefix}.rounds`, evo.rounds, 0, 8);
@@ -99,8 +127,29 @@ function validateEvolutionFields(errors: string[], evo: Record<string, unknown>,
 	validateIntBound(errors, `${prefix}.ancestorDepthK`, evo.ancestorDepthK, 0, 8);
 	validateIntBound(errors, `${prefix}.inspirationCountIota`, evo.inspirationCountIota, 1, 4);
 	validateIntBound(errors, `${prefix}.rngSeed`, evo.rngSeed, 0, 2_147_483_647);
+	validateIntBound(errors, `${prefix}.targetCells`, evo.targetCells, 1, 16);
+	validateIntBound(errors, `${prefix}.judgeFinalists`, evo.judgeFinalists, 2, 8);
 	if (evo.stallMetaPrompt !== undefined && typeof evo.stallMetaPrompt !== "boolean") {
 		errors.push(`${prefix}.stallMetaPrompt must be a boolean.`);
+	}
+	if (evo.enforceProdEditForBugfix !== undefined && typeof evo.enforceProdEditForBugfix !== "boolean") {
+		errors.push(`${prefix}.enforceProdEditForBugfix must be a boolean.`);
+	}
+	if (evo.crossTestJudge !== undefined && typeof evo.crossTestJudge !== "boolean") {
+		errors.push(`${prefix}.crossTestJudge must be a boolean.`);
+	}
+	if (evo.agenticRubricJudge !== undefined && typeof evo.agenticRubricJudge !== "boolean") {
+		errors.push(`${prefix}.agenticRubricJudge must be a boolean.`);
+	}
+	validateIntBound(errors, `${prefix}.agenticRubricTurns`, evo.agenticRubricTurns, 1, 12);
+	if (evo.archiveMode !== undefined && !VALID_ARCHIVE_MODES.has(String(evo.archiveMode))) {
+		errors.push(`${prefix}.archiveMode "${String(evo.archiveMode)}" is invalid.`);
+	}
+	if (evo.islandScheduler !== undefined && !VALID_ISLAND_SCHEDULERS.has(String(evo.islandScheduler))) {
+		errors.push(`${prefix}.islandScheduler "${String(evo.islandScheduler)}" is invalid.`);
+	}
+	if (evo.cellFillMode !== undefined && !VALID_CELL_FILL_MODES.has(String(evo.cellFillMode))) {
+		errors.push(`${prefix}.cellFillMode "${String(evo.cellFillMode)}" is invalid.`);
 	}
 	if (evo.axes !== undefined) {
 		const check = validateAxisSpecs(evo.axes);
@@ -147,6 +196,9 @@ export function validateRepoSwarmConfig(raw: unknown): { ok: boolean; errors: st
 				errors.push(`commands.benchGoal must be "higher" or "lower".`);
 			}
 			validateIntBound(errors, "commands.timeoutMs", cmds.timeoutMs, 1000, 3_600_000);
+			if (cmds.cargoTargetSeedDir !== undefined && typeof cmds.cargoTargetSeedDir !== "string") {
+				errors.push("commands.cargoTargetSeedDir must be a string.");
+			}
 		}
 	}
 	if (cfg.evolution !== undefined) {
@@ -288,7 +340,16 @@ export function buildInitialRepoConfig(repoRoot: string, preset: TaskPresetName 
 			migrationCount: DEFAULT_EVOLUTION_CONFIG.migrationCount,
 			ancestorDepthK: DEFAULT_EVOLUTION_CONFIG.ancestorDepthK,
 			inspirationCountIota: DEFAULT_EVOLUTION_CONFIG.inspirationCountIota,
-			stallMetaPrompt: true,
+			stallMetaPrompt: DEFAULT_EVOLUTION_CONFIG.stallMetaPrompt,
+			archiveMode: DEFAULT_EVOLUTION_CONFIG.archiveMode,
+			targetCells: DEFAULT_EVOLUTION_CONFIG.targetCells,
+			islandScheduler: DEFAULT_EVOLUTION_CONFIG.islandScheduler,
+			cellFillMode: DEFAULT_EVOLUTION_CONFIG.cellFillMode,
+			enforceProdEditForBugfix: DEFAULT_EVOLUTION_CONFIG.enforceProdEditForBugfix,
+			judgeFinalists: DEFAULT_EVOLUTION_CONFIG.judgeFinalists,
+			crossTestJudge: DEFAULT_EVOLUTION_CONFIG.crossTestJudge,
+			agenticRubricJudge: DEFAULT_EVOLUTION_CONFIG.agenticRubricJudge,
+			agenticRubricTurns: DEFAULT_EVOLUTION_CONFIG.agenticRubricTurns,
 		},
 		trace: {
 			enabled: true,
@@ -477,6 +538,52 @@ export function resolveEffectiveSwarmConfig(options: {
 		? base.evolution.rngSeed
 		: plan?.evolution.rngSeed ?? repoConfig?.evolution?.rngSeed ?? base.evolution.rngSeed;
 
+	const archiveMode =
+		plan?.evolution.archiveMode ??
+		repoConfig?.evolution?.archiveMode ??
+		base.evolution.archiveMode ??
+		DEFAULT_EVOLUTION_CONFIG.archiveMode;
+	const targetCells =
+		plan?.evolution.targetCells ??
+		repoConfig?.evolution?.targetCells ??
+		base.evolution.targetCells ??
+		DEFAULT_EVOLUTION_CONFIG.targetCells;
+	const islandScheduler =
+		plan?.evolution.islandScheduler ??
+		repoConfig?.evolution?.islandScheduler ??
+		base.evolution.islandScheduler ??
+		DEFAULT_EVOLUTION_CONFIG.islandScheduler;
+	const cellFillMode =
+		plan?.evolution.cellFillMode ??
+		repoConfig?.evolution?.cellFillMode ??
+		base.evolution.cellFillMode ??
+		DEFAULT_EVOLUTION_CONFIG.cellFillMode;
+	const enforceProdEditForBugfix =
+		plan?.evolution.enforceProdEditForBugfix ??
+		repoConfig?.evolution?.enforceProdEditForBugfix ??
+		base.evolution.enforceProdEditForBugfix ??
+		DEFAULT_EVOLUTION_CONFIG.enforceProdEditForBugfix;
+	const judgeFinalists =
+		plan?.evolution.judgeFinalists ??
+		repoConfig?.evolution?.judgeFinalists ??
+		base.evolution.judgeFinalists ??
+		DEFAULT_EVOLUTION_CONFIG.judgeFinalists;
+	const crossTestJudge =
+		plan?.evolution.crossTestJudge ??
+		repoConfig?.evolution?.crossTestJudge ??
+		base.evolution.crossTestJudge ??
+		DEFAULT_EVOLUTION_CONFIG.crossTestJudge;
+	const agenticRubricJudge =
+		plan?.evolution.agenticRubricJudge ??
+		repoConfig?.evolution?.agenticRubricJudge ??
+		base.evolution.agenticRubricJudge ??
+		DEFAULT_EVOLUTION_CONFIG.agenticRubricJudge;
+	const agenticRubricTurns =
+		plan?.evolution.agenticRubricTurns ??
+		repoConfig?.evolution?.agenticRubricTurns ??
+		base.evolution.agenticRubricTurns ??
+		DEFAULT_EVOLUTION_CONFIG.agenticRubricTurns;
+
 	const presetObj = getTaskPreset(preset);
 	const totalEvals = branches * (rounds + 1);
 	const effectiveIslands = Math.max(1, Math.min(islands, branches));
@@ -533,6 +640,8 @@ export function resolveEffectiveSwarmConfig(options: {
 		? base.verification.timeoutMs
 		: repoConfig?.commands?.timeoutMs ?? base.verification.timeoutMs ?? 120_000;
 
+	const cargoTargetSeedDir = trustedRepoCmds?.cargoTargetSeedDir ?? base.verification.cargoTargetSeedDir;
+
 	const constraints = Array.from(
 		new Set([
 			...(repoConfig?.constraints ?? []),
@@ -578,6 +687,15 @@ export function resolveEffectiveSwarmConfig(options: {
 			inspirationCountIota,
 			stallMetaPrompt,
 			axes,
+			...(archiveMode ? { archiveMode } : {}),
+			...(targetCells !== undefined ? { targetCells } : {}),
+			...(islandScheduler ? { islandScheduler } : {}),
+			...(cellFillMode ? { cellFillMode } : {}),
+			...(enforceProdEditForBugfix !== undefined ? { enforceProdEditForBugfix } : {}),
+			...(judgeFinalists !== undefined ? { judgeFinalists } : {}),
+			...(crossTestJudge !== undefined ? { crossTestJudge } : {}),
+			...(agenticRubricJudge !== undefined ? { agenticRubricJudge } : {}),
+			...(agenticRubricTurns !== undefined ? { agenticRubricTurns } : {}),
 			rngSeed,
 		},
 		verification: {
@@ -587,6 +705,7 @@ export function resolveEffectiveSwarmConfig(options: {
 			benchMetricRegex,
 			benchGoal,
 			timeoutMs,
+			...(cargoTargetSeedDir ? { cargoTargetSeedDir } : {}),
 		},
 		testCommand,
 		testTimeoutMs: timeoutMs,

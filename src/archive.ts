@@ -100,12 +100,15 @@ export function computeFitness(
 	gate: TestGateResult,
 	churnLoc: number,
 	weights: FitnessWeights = getTaskPreset("bugfix").fitnessWeights,
+	smoothChurnTiebreak = false,
 ): number {
 	if (gate.aborted) {
 		return 0;
 	}
 
-	const churnPenalty = Math.min(churnLoc, weights.maxChurnPenaltyLoc) * weights.churnPenaltyPerLoc;
+	const baseChurnPenalty = Math.min(churnLoc, weights.maxChurnPenaltyLoc) * weights.churnPenaltyPerLoc;
+	const overflowChurn = smoothChurnTiebreak ? Math.max(0, churnLoc - weights.maxChurnPenaltyLoc) : 0;
+	const churnPenalty = baseChurnPenalty + (overflowChurn > 0 ? Math.log2(1 + overflowChurn) * 0.5 : 0);
 
 	// Judge-only or benchmark-only mode (no check or test command configured)
 	if (!gate.executed && !gate.checkExecuted) {
@@ -342,6 +345,22 @@ export class MapElitesArchive {
 		}
 		return best === -Infinity ? 0 : best;
 	}
+
+	/** Re-classify all existing candidates under updated axes (used by MESB sliding boundaries & progressive resolution). */
+	rebinAll(axes: readonly AxisSpec[]): void {
+		this.grid.clear();
+		for (const c of this.allCandidates) {
+			c.niche = classifyNicheWithAxes(
+				{ diff: c.diff, filesTouched: c.filesTouched, churnLoc: c.churnLoc },
+				axes,
+			);
+			const key = c.niche.key;
+			const prev = this.grid.get(key);
+			if (!prev || c.fitness > prev.fitness) {
+				this.grid.set(key, c);
+			}
+		}
+	}
 }
 
 /**
@@ -506,9 +525,37 @@ export class IslandPopulation {
 		return best === -Infinity ? 0 : best;
 	}
 
-	/** Return top `k` global finalists (distinct passing elites across all islands, or compiling/stepping stones). */
+	/** Re-classify every island archive under updated axes (MESB / progressive resolution). */
+	rebinAll(axes: readonly AxisSpec[]): void {
+		for (const isl of this.islands) {
+			isl.rebinAll(axes);
+		}
+	}
+
+	/** Trace primary ancestor chain back to the root candidate ID (for lineage-diverse finalist selection). */
+	private rootLineageId(id: string): string {
+		const visited = new Set<string>();
+		let cur = id;
+		while (!visited.has(cur)) {
+			visited.add(cur);
+			const node = this.globalById.get(cur);
+			if (!node || node.parents.length === 0) return cur;
+			cur = node.parents[0];
+		}
+		return cur;
+	}
+
+	/**
+	 * Return top `k` global finalists (distinct passing elites across all islands, or compiling/stepping stones).
+	 * Priority order:
+	 *   1. Distinct active MAP-Elites cell elites (sorted by fitness descending).
+	 *   2. When fewer than `k` cells are occupied, prefer candidates from distinct root lineages first
+	 *      so the Judge compares genuinely different solutions rather than near-identical clones.
+	 *   3. Fill any remaining slots by raw fitness descending.
+	 */
 	topForSelection(k = 3): CandidateElite[] {
 		const seen = new Set<string>();
+		const seenRoots = new Set<string>();
 		const pool = this.allPassing.length > 0 ? this.allPassing : this.allCandidates;
 		const cellElites: CandidateElite[] = [];
 		for (const isl of this.islands) {
@@ -524,9 +571,30 @@ export class IslandPopulation {
 		cellElites.sort((a, b) => b.fitness - a.fitness || a.id.localeCompare(b.id));
 		if (cellElites.length >= k) return cellElites.slice(0, k);
 
+		const picked = [...cellElites];
+		for (const c of picked) seenRoots.add(this.rootLineageId(c.id));
+
 		const rest = pool
 			.filter((c) => !seen.has(c.fingerprint))
 			.sort((a, b) => b.fitness - a.fitness || a.id.localeCompare(b.id));
-		return [...cellElites, ...rest].slice(0, k);
+
+		// Prefer distinct root lineages before taking multiple descendants of the same seed
+		for (const c of rest) {
+			if (picked.length >= k) break;
+			const root = this.rootLineageId(c.id);
+			if (!seenRoots.has(root)) {
+				seenRoots.add(root);
+				seen.add(c.fingerprint);
+				picked.push(c);
+			}
+		}
+		for (const c of rest) {
+			if (picked.length >= k) break;
+			if (!seen.has(c.fingerprint)) {
+				seen.add(c.fingerprint);
+				picked.push(c);
+			}
+		}
+		return picked.slice(0, k);
 	}
 }

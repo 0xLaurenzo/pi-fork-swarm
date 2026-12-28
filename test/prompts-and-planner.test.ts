@@ -46,16 +46,25 @@ test("PromptRegistry resolves packs, allows single-component overrides, and rend
 	assert.match(metaExec, /META-PROMPTING EXPLORATION/);
 	assert.doesNotMatch(metaExec, /Ancestor 1/);
 
-	// Depth Exploitation preview includes ordered lineage trajectory
-	const depthPreview = renderPromptPreview({
+	// Depth Exploitation preview includes lineage scores (default swarm-v2) and full trajectory (codeevolve-v1)
+	const depthPreviewDefault = renderPromptPreview({
 		role: "depthExploit",
 		task: "Fix parser crash",
 		presetName: "bugfix",
 	});
-	assert.match(depthPreview, /LINEAGE TRAJECTORY/);
+	assert.match(depthPreviewDefault, /Lineage scores:/);
+
+	const depthPreviewLegacy = renderPromptPreview({
+		role: "depthExploit",
+		task: "Fix parser crash",
+		presetName: "bugfix",
+		packId: "codeevolve-v1",
+	});
+	assert.match(depthPreviewLegacy, /LINEAGE TRAJECTORY/);
 
 	// Prompt catalog markdown includes all packs and presets
 	const catalog = formatPromptCatalogMarkdown();
+	assert.match(catalog, /swarm-v2/);
 	assert.match(catalog, /codeevolve-v1/);
 	assert.match(catalog, /compact-v1/);
 	assert.match(catalog, /perf/);

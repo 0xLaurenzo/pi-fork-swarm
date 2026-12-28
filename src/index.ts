@@ -151,7 +151,17 @@ const ForkSwarmParams = Type.Object({
 	),
 	model: Type.Optional(
 		Type.String({
-			description: "Optional model override ('provider/id' or pattern). Defaults to active Pi model.",
+			description: "Optional model override ('provider/id' or pattern) for Coordinator/default role. Defaults to active Pi model.",
+		}),
+	),
+	workerModel: Type.Optional(
+		Type.String({
+			description: "Optional model override specifically for Implementor worker agents. Defaults to `model`.",
+		}),
+	),
+	judgeModel: Type.Optional(
+		Type.String({
+			description: "Optional model override specifically for the Final Judge. Defaults to `model`.",
 		}),
 	),
 	thinking: Type.Optional(
@@ -865,6 +875,8 @@ export default function piForkSwarmExtension(pi: ExtensionAPI) {
 					testCommand,
 					trunkMode: (params.trunkMode ?? DEFAULT_SWARM_CONFIG.trunkMode) as TrunkMode,
 					modelOverride: params.model,
+					workerModelOverride: params.workerModel,
+					judgeModelOverride: params.judgeModel,
 					thinkingOverride: params.thinking as ThinkingLevel | undefined,
 					autoApply: Boolean(params.applyWinner),
 					planPath: resolvedPlanPath,

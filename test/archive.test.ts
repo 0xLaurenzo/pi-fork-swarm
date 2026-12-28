@@ -12,6 +12,7 @@ import {
 	sampleByRank,
 	selectSeedSpecs,
 } from "../src/archive.ts";
+import { resolvePromptPack } from "../src/prompts/index.ts";
 import { getTaskPreset } from "../src/prompts/presets.ts";
 import type { CandidateElite, TestGateResult } from "../src/types.ts";
 
@@ -341,4 +342,71 @@ test("selectSeedSpecs returns requested branch count with unique names", () => {
 	const specs = selectSeedSpecs(6);
 	assert.equal(specs.length, 6);
 	assert.equal(new Set(specs.map((s) => s.name)).size, 6);
+});
+
+test("IslandPopulation.topForSelection prefers distinct root lineages when cells collapse", () => {
+	const pop = new IslandPopulation(1);
+	// All 4 passing candidates fall in the SAME cell (churn=broad|scope=multi_file).
+	// Lineage A has 2 high-fitness variants; Lineage B and C are distinct roots with slightly lower fitness.
+	const a0 = makeElite(
+		"a0",
+		"--- a/a.rs\n+++ b/a.rs\n+a0\n--- a/t.rs\n+++ b/t.rs\n+t0\n",
+		40,
+		["a.rs", "t.rs"],
+		{ passed: true, exitCode: 0, testsPassedCount: 10, testsFailedCount: 0 },
+		{ parents: [] },
+	);
+	const a1 = makeElite(
+		"a1",
+		"--- a/a.rs\n+++ b/a.rs\n+a1\n--- a/t.rs\n+++ b/t.rs\n+t1\n",
+		42,
+		["a.rs", "t.rs"],
+		{ passed: true, exitCode: 0, testsPassedCount: 10, testsFailedCount: 0 },
+		{ parents: ["a0"] },
+	);
+	const b0 = makeElite(
+		"b0",
+		"--- a/a.rs\n+++ b/a.rs\n+b0\n--- a/t.rs\n+++ b/t.rs\n+tb0\n",
+		55,
+		["a.rs", "t.rs"],
+		{ passed: true, exitCode: 0, testsPassedCount: 10, testsFailedCount: 0 },
+		{ parents: [] },
+	);
+	const c0 = makeElite(
+		"c0",
+		"--- a/a.rs\n+++ b/a.rs\n+c0\n--- a/t.rs\n+++ b/t.rs\n+tc0\n",
+		65,
+		["a.rs", "t.rs"],
+		{ passed: true, exitCode: 0, testsPassedCount: 10, testsFailedCount: 0 },
+		{ parents: [] },
+	);
+	pop.insert(a0);
+	pop.insert(a1);
+	pop.insert(b0);
+	pop.insert(c0);
+
+	// Even though a1 has higher fitness than b0 and c0, topForSelection(3) picks [a0, b0, c0] (3 distinct lineages)!
+	assert.deepEqual(
+		pop.topForSelection(3).map((e) => e.id),
+		["a0", "b0", "c0"],
+	);
+});
+
+test("judge.full_diff.v1 resolves cleanly and preserves diffs beyond 2600 chars", () => {
+	const pack = resolvePromptPack("compact-v1", { judge: "judge.full_diff.v1" });
+	assert.equal(pack.judge.id, "judge.full_diff.v1");
+	const longDiff = `--- a/src/lib.rs\n+++ b/src/lib.rs\n+${"x".repeat(4500)}\n+TAIL_MARKER\n`;
+	const cand = makeElite("g0_a", longDiff, 10, ["src/lib.rs"], {
+		passed: true,
+		exitCode: 0,
+		testsPassedCount: 5,
+		testsFailedCount: 0,
+	});
+	const rendered = pack.judge.render({
+		task: "Fix bug",
+		preset: getTaskPreset("bugfix"),
+		constraints: [],
+		candidates: [cand],
+	});
+	assert.ok(rendered.includes("TAIL_MARKER"), "Expected full-diff judge to retain diff content past 2600 chars");
 });

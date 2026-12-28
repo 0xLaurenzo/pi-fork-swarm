@@ -218,6 +218,7 @@ function runShellCommand(
 	timeoutMs: number,
 	signal?: AbortSignal,
 	buildDir?: string,
+	cargoTargetDir?: string,
 ): Promise<ShellRunResult> {
 	// Never spawn a subprocess if already aborted!
 	if (signal?.aborted) {
@@ -239,7 +240,10 @@ function runShellCommand(
 
 	// Isolate per-slot Cargo build output outside `repoRoot` so workers never pollute
 	// the user's `target/` directory or contend on Cargo build locks.
-	if (!env.CARGO_TARGET_DIR && fs.existsSync(path.join(repoRoot, "Cargo.toml"))) {
+	if (cargoTargetDir) {
+		env.CARGO_TARGET_DIR = cargoTargetDir;
+		if (!env.CARGO_INCREMENTAL) env.CARGO_INCREMENTAL = "0";
+	} else if (!env.CARGO_TARGET_DIR && fs.existsSync(path.join(repoRoot, "Cargo.toml"))) {
 		env.CARGO_TARGET_DIR = buildDir
 			? path.join(buildDir, "cargo-target")
 			: path.join(worktreeDir, ".swarm-cargo-target");
@@ -349,6 +353,7 @@ export async function runVerificationGate(
 	verification: VerificationConfig,
 	signal?: AbortSignal,
 	buildDir?: string,
+	cargoTargetDir?: string,
 ): Promise<TestGateResult> {
 	const checkCmd = verification.checkCommand?.trim() || null;
 	const testCmd = verification.testCommand?.trim() || null;
@@ -406,7 +411,7 @@ export async function runVerificationGate(
 	// Step 1: Optional fast compile/typecheck gate
 	if (checkCmd) {
 		checkExecuted = true;
-		const chk = await runShellCommand(worktreeDir, repoRoot, checkCmd, timeoutMs, signal, buildDir);
+		const chk = await runShellCommand(worktreeDir, repoRoot, checkCmd, timeoutMs, signal, buildDir, cargoTargetDir);
 		totalDuration += chk.durationMs;
 		if (chk.aborted) {
 			return {
@@ -464,7 +469,7 @@ export async function runVerificationGate(
 
 	if (testCmd) {
 		executed = true;
-		const tst = await runShellCommand(worktreeDir, repoRoot, testCmd, timeoutMs, signal, buildDir);
+		const tst = await runShellCommand(worktreeDir, repoRoot, testCmd, timeoutMs, signal, buildDir, cargoTargetDir);
 		totalDuration += tst.durationMs;
 		if (tst.aborted) {
 			return {
@@ -507,7 +512,7 @@ export async function runVerificationGate(
 	let benchMetric: number | null = null;
 	if (benchCmd && (passed || !testCmd) && compiled && !signal?.aborted) {
 		benchExecuted = true;
-		const bRes = await runShellCommand(worktreeDir, repoRoot, benchCmd, timeoutMs, signal, buildDir);
+		const bRes = await runShellCommand(worktreeDir, repoRoot, benchCmd, timeoutMs, signal, buildDir, cargoTargetDir);
 		totalDuration += bRes.durationMs;
 		if (bRes.aborted) {
 			return {

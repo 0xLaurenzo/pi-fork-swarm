@@ -383,6 +383,116 @@ export const JUDGE_CODEEVOLVE_V1: PromptComponent<JudgePromptContext> = {
 	},
 };
 
+export const JUDGE_FULL_DIFF_V1: PromptComponent<JudgePromptContext> = {
+	id: "judge.full_diff.v1",
+	role: "judge",
+	description: "Full-diff rubric-driven zero-tool judge (8k char diff budget, anti-churn-bias).",
+	render(ctx) {
+		const candBlocks = ctx.candidates.map(
+			(c) =>
+				`=== ${c.id} (op=${c.operator}, island=${c.islandId}, niche=${c.niche.key}, fitness=${c.fitness}, churn=${c.churnLoc} LOC, ${formatGateStatus(c)}) ===\n` +
+				`Files: ${c.filesTouched.join(", ")}\n` +
+				`\`\`\`diff\n${c.diff.slice(0, 8000)}\n\`\`\``,
+		);
+		const idList = ctx.candidates.map((c) => c.id);
+		return [
+			`Do NOT call any tools. Compare the ${ctx.candidates.length} candidate implementations for (${ctx.preset.label}): ${ctx.task}`,
+			...formatConstraintsBlock(ctx.constraints),
+			"",
+			"Evaluation rubric (ordered by priority):",
+			...ctx.preset.judgeRubric.map((r, i) => `${i + 1}. ${r}`),
+			"",
+			"Judging rules:",
+			"- Inspect BOTH production code changes and test coverage across each full diff.",
+			"- Do NOT pick a candidate solely because its diff is shorter when another handles the root cause or edge cases more completely.",
+			"- Penalize brittle workarounds, missed code paths, or unrequested behavioral changes.",
+			"",
+			...candBlocks,
+			"",
+			`Start your very first line with: \`WINNER: <id>\` where <id> is one of: ${idList.join(", ")}.`,
+			"Then give 2–4 concise bullet points comparing the candidates against the rubric.",
+		].join("\n");
+	},
+};
+
+/**
+ * Read-only Agentic Verifier prompt (J3 / J23, inspired by Agentic Rubrics arXiv:2601.04171).
+ * Forked from the shared Scout trunk in read-only mode so the verifier inspects exact callers,
+ * invariants, and edge cases before synthesizing a 5-criterion repo-grounded rubric.
+ */
+export function buildAgenticRubricPrompt(
+	task: string,
+	preset: TaskPreset,
+	constraints: readonly string[],
+): string {
+	return [
+		`You are an expert read-only code verifier preparing to judge candidate fixes (${preset.label}).`,
+		"Use `read`, `grep`, `find`, or `ls` (do NOT edit files or run bash) to verify the exact callers, invariants, strict/lenient boundaries, and subtle edge cases in this repository.",
+		"Then synthesize a concrete, repo-grounded verification rubric: **5 specific yes/no criteria** (R1–R5) that separate a truly complete fix from a superficial or partial one.",
+		"",
+		`Task: ${task}`,
+		...formatConstraintsBlock(constraints),
+		"",
+		"Keep your final output concise: list R1–R5 with the exact file/symbol/invariant each criterion checks.",
+	].join("\n");
+}
+
+export const JUDGE_BLIND_TOURNAMENT_V1: PromptComponent<JudgePromptContext> = {
+	id: "judge.blind_tournament.v1",
+	role: "judge",
+	description:
+		"Blind, de-anchored full-diff judge (shuffled order, anonymous Candidate_A/B/C labels, stripped fitness/churn headers, cross-testing tournament + agentic rubric evidence).",
+	render(ctx) {
+		const labels =
+			ctx.blindLabels && ctx.blindLabels.length === ctx.candidates.length
+				? ctx.blindLabels
+				: ctx.candidates.map((_, i) => `Candidate_${String.fromCharCode(65 + i)}`);
+
+		const candBlocks = ctx.candidates.map((c, i) => {
+			const label = labels[i];
+			return (
+				`=== ${label} (${formatGateStatus(c)}) ===\n` +
+				`Files: ${c.filesTouched.join(", ")}\n` +
+				`\`\`\`diff\n${c.diff.slice(0, 8000)}\n\`\`\``
+			);
+		});
+
+		const rubricBlock =
+			ctx.rubricContext && ctx.rubricContext.trim()
+				? [
+						"",
+						"Repo-grounded verification rubric (score EVERY candidate against each criterion R1–R5):",
+						ctx.rubricContext.trim(),
+					]
+				: [];
+
+		const tournamentBlock =
+			ctx.crossTestSummary && ctx.crossTestSummary.trim()
+				? ["", ctx.crossTestSummary.trim(), ""]
+				: [""];
+
+		return [
+			`Do NOT call any tools. Compare the ${ctx.candidates.length} anonymized candidate implementations (presented in random order) for (${ctx.preset.label}): ${ctx.task}`,
+			...formatConstraintsBlock(ctx.constraints),
+			"",
+			"Evaluation rubric (ordered by priority):",
+			...ctx.preset.judgeRubric.map((r, i) => `${i + 1}. ${r}`),
+			...rubricBlock,
+			"",
+			"Judging rules:",
+			"- Inspect BOTH production code changes and test coverage across each full diff.",
+			"- Weight hard execution evidence from the Cross-Testing Tournament (if present) heavily: ONLY an explicit `TEST_FAIL` on a sibling's compiled test suite proves a behavioral defect; `INCOMPATIBLE` merely indicates different helper/API naming and must NEVER be penalized.",
+			"- Do NOT reject a candidate solely because it removes, narrows, or alters an existing fallback when that fallback is itself the root cause of the reported bug.",
+			"- Do NOT favor a candidate solely because its diff is shorter when another handles the root cause or edge cases more completely.",
+			...tournamentBlock,
+			...candBlocks,
+			"",
+			`Start your very first line with: \`WINNER: <label>\` where <label> is one of: ${labels.join(", ")}.`,
+			"Then give 2–4 concise bullet points comparing the candidates against the rubric and tournament evidence.",
+		].join("\n");
+	},
+};
+
 export const ALL_PROMPT_COMPONENTS = [
 	SCOUT_CODEEVOLVE_V1,
 	SCOUT_COMPACT_V1,
@@ -395,4 +505,6 @@ export const ALL_PROMPT_COMPONENTS = [
 	CROSSOVER_CODEEVOLVE_V1,
 	CROSSOVER_COMPACT_V1,
 	JUDGE_CODEEVOLVE_V1,
+	JUDGE_FULL_DIFF_V1,
+	JUDGE_BLIND_TOURNAMENT_V1,
 ] as const;

@@ -88,6 +88,12 @@ export interface JudgePromptContext {
 	preset: TaskPreset;
 	candidates: readonly CandidateElite[];
 	constraints: readonly string[];
+	/** Optional anonymous labels (e.g. `["Candidate_A", "Candidate_B"]`) for blind, de-anchored judging. */
+	blindLabels?: readonly string[];
+	/** Optional formatted cross-testing tournament summary (execution evidence across sibling test suites). */
+	crossTestSummary?: string;
+	/** Optional repo-grounded verification rubric synthesized by the Agentic Rubric verifier (J3/J23). */
+	rubricContext?: string;
 }
 
 export interface PromptComponent<TCtx> {

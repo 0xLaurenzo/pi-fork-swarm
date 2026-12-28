@@ -16,11 +16,13 @@
  */
 
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
+	createBashToolDefinition,
 	CURRENT_SESSION_VERSION,
 	DefaultResourceLoader,
 	type ExtensionFactory,
@@ -42,6 +44,36 @@ export const SWARM_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls
 
 const MUTATING_TOOLS = new Set(["edit", "write", "bash"]);
 const WRITE_PATH_TOOLS = new Set(["edit", "write"]);
+const ALL_PATH_TOOLS = new Set(["read", "grep", "find", "ls", "edit", "write"]);
+const HERMETIC_GLOBAL_SYMBOL = Symbol.for("pi-fork-swarm.hermeticConfig");
+
+interface HermeticBenchConfig {
+	enabled: boolean;
+	sandboxProfilePath?: string | null;
+}
+
+function getHermeticBenchConfig(): HermeticBenchConfig | null {
+	const cfg = (globalThis as Record<PropertyKey, unknown>)[HERMETIC_GLOBAL_SYMBOL] as
+		| HermeticBenchConfig
+		| undefined;
+	return cfg?.enabled ? cfg : null;
+}
+
+const HERMETIC_STRIP_ENV_KEYS = [
+	"BENCH_TARGETS_DIR",
+	"PI_SDK_DIST_INDEX",
+	"OLDPWD",
+	"PWD",
+	"INIT_CWD",
+	"GH_TOKEN",
+	"GITHUB_TOKEN",
+	"GH_ENTERPRISE_TOKEN",
+	"GIT_ASKPASS",
+	"SSH_AUTH_SOCK",
+];
+
+const HERMETIC_DISALLOWED_BASH_RE =
+	/\b(curl|wget|gh)\b|https?:\/\/|github\.com|\bgit\s+(fetch|pull|clone|ls-remote)\b|suite\.json|benchmarks\/repos/i;
 
 export interface TrunkSnapshot {
 	repoRoot: string;
@@ -62,6 +94,10 @@ export interface ChildRunOptions {
 	prompt: string;
 	maxTurns: number;
 	trunk?: TrunkSnapshot;
+	/** When true, snapshot and return the child's post-run `fileEntries` (used by Variant B worker self-placement). */
+	captureBranchEntries?: boolean;
+	/** Optional per-worker environment overrides injected into `bash` tool executions (e.g. per-slot `CARGO_TARGET_DIR`). */
+	envOverrides?: Record<string, string>;
 	signal?: AbortSignal;
 	onProgress?: (info: { turns: number; lastTool?: string }) => void;
 }
@@ -237,16 +273,28 @@ function createPrefixLockExtension(
 			}
 			// P0 Containment: block any `edit` or `write` targeting outside the isolated worktree
 			// (including absolute paths into the user's real checkout or symlink escapes).
-			if (mode === "worker" && WRITE_PATH_TOOLS.has(event.toolName)) {
+			const hermetic = getHermeticBenchConfig();
+			const pathTools = hermetic ? ALL_PATH_TOOLS : WRITE_PATH_TOOLS;
+			if ((mode === "worker" || (hermetic && mode === "scout")) && pathTools.has(event.toolName)) {
 				const rawPath = (event.input as { path?: unknown } | undefined)?.path;
 				if (typeof rawPath === "string" && rawPath.trim().length > 0) {
 					const check = checkPathWithinWorktree(rawPath, worktreeDir);
 					if (!check.ok) {
 						return {
 							block: true,
-							reason: `Blocked ${event.toolName} targeting path outside isolated worktree ("${rawPath}"). Use paths relative to the repository root so edits stay inside your isolated worktree.`,
+							reason: `Blocked ${event.toolName} targeting path outside isolated worktree ("${rawPath}"). Use paths relative to the repository root so access stays inside your isolated worktree.`,
 						};
 					}
+				}
+			}
+			// Defense-in-depth in hermetic benchmark mode: block explicit network / host-leak shell commands.
+			if (hermetic && mode === "worker" && event.toolName === "bash") {
+				const cmd = (event.input as { command?: unknown } | undefined)?.command;
+				if (typeof cmd === "string" && HERMETIC_DISALLOWED_BASH_RE.test(cmd)) {
+					return {
+						block: true,
+						reason: "Blocked bash command attempting network access or external benchmark lookup in offline isolated mode.",
+					};
 				}
 			}
 			return undefined;
@@ -270,6 +318,8 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		prompt,
 		maxTurns,
 		trunk,
+		captureBranchEntries = false,
+		envOverrides,
 		signal,
 		onProgress,
 	} = options;
@@ -289,7 +339,7 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 	const settingsManager = SettingsManager.inMemory(
 		{
 			compaction: { enabled: false },
-			retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000, maxDelayMs: 10_000 },
+			retry: { enabled: true, maxRetries: 4, baseDelayMs: 1000, maxDelayMs: 15_000 },
 		},
 		{ projectTrusted },
 	);
@@ -319,6 +369,53 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		sessionManager = SessionManager.inMemory(repoRoot);
 	}
 
+	const hermetic = getHermeticBenchConfig();
+	const needsCustomBash = Boolean(hermetic) || Boolean(envOverrides && Object.keys(envOverrides).length > 0);
+	const customTools = needsCustomBash
+		? [
+				createBashToolDefinition(worktreeDir, {
+					spawnHook: (ctx) => {
+						let env: Record<string, string | undefined> = { ...ctx.env };
+						if (hermetic) {
+							for (const k of HERMETIC_STRIP_ENV_KEYS) delete env[k];
+							for (const k of Object.keys(env)) {
+								if (k.startsWith("ANTIGRAVITY_")) delete env[k];
+							}
+							env = {
+								...env,
+								CARGO_NET_OFFLINE: "true",
+								GIT_TERMINAL_PROMPT: "0",
+								GIT_CONFIG_GLOBAL: "/dev/null",
+								GIT_CONFIG_NOSYSTEM: "1",
+								HTTP_PROXY: "http://127.0.0.1:1",
+								HTTPS_PROXY: "http://127.0.0.1:1",
+								ALL_PROXY: "http://127.0.0.1:1",
+								http_proxy: "http://127.0.0.1:1",
+								https_proxy: "http://127.0.0.1:1",
+								all_proxy: "http://127.0.0.1:1",
+								NO_PROXY: "",
+								GH_HOST: "offline.invalid",
+							};
+						}
+						if (envOverrides) {
+							env = { ...env, ...envOverrides };
+						}
+						let command = ctx.command;
+						if (
+							hermetic?.sandboxProfilePath &&
+							process.platform === "darwin" &&
+							fs.existsSync("/usr/bin/sandbox-exec")
+						) {
+							const quotedProfile = `'${hermetic.sandboxProfilePath.replace(/'/g, `'\\''`)}'`;
+							env.__PI_SANDBOX_CMD = command;
+							command = `/usr/bin/sandbox-exec -f ${quotedProfile} /bin/bash -c 'cmd="$__PI_SANDBOX_CMD"; unset __PI_SANDBOX_CMD; exec /bin/bash -c "$cmd"'`;
+						}
+						return { ...ctx, command, env };
+					},
+				}),
+			]
+		: undefined;
+
 	const { session } = await createAgentSession({
 		cwd: worktreeDir,
 		agentDir,
@@ -326,6 +423,7 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		model,
 		thinkingLevel,
 		tools: [...SWARM_TOOLS],
+		...(customTools ? { customTools } : {}),
 		resourceLoader,
 		sessionManager,
 		settingsManager,
@@ -417,7 +515,8 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 		signal?.removeEventListener("abort", onAbort);
 	}
 
-	const fileEntries = mode === "scout" ? snapshotBranchEntries(session.sessionManager, repoRoot) : [];
+	const fileEntries =
+		mode === "scout" || captureBranchEntries ? snapshotBranchEntries(session.sessionManager, repoRoot) : [];
 	session.dispose();
 
 	return {

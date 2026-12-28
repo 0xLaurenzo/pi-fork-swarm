@@ -13,7 +13,7 @@
  * - Cleans up only owned temporary worktrees (never runs repo-wide `git worktree prune`).
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -100,7 +100,44 @@ export interface ManagedWorktree {
 	dir: string;
 	/** Per-slot scratch directory outside the worktree (used for Cargo target / build caches). */
 	buildDir: string;
+	/** Optional lock-free per-slot Cargo target dir (APFS CoW clone of seed cache on macOS). */
+	cargoTargetDir?: string;
 	baseCommit: string;
+}
+
+/**
+ * Prepare a lock-free per-slot Cargo target directory inside `buildDir`.
+ *
+ * On macOS APFS, cloning a warm `seedDir` via `cp -cR` takes ~0.1–0.3s and near-zero
+ * extra disk blocks (copy-on-write), letting all parallel workers compile and test
+ * concurrently with zero `.cargo-lock` serialization!
+ */
+export function prepareSlotCargoTarget(seedDir: string | undefined, buildDir: string): string {
+	const slotTarget = path.join(buildDir, "cargo-target");
+	if (fs.existsSync(slotTarget)) return slotTarget;
+
+	if (seedDir && fs.existsSync(seedDir)) {
+		if (process.platform === "darwin") {
+			const cpRes = spawnSync("cp", ["-cR", seedDir, slotTarget], {
+				encoding: "utf-8",
+				timeout: 60_000,
+			});
+			if (cpRes.status === 0 && fs.existsSync(slotTarget)) {
+				// Clear cloned flock marker files so Cargo acquires locks cleanly in this slot.
+				for (const rel of [".cargo-lock", path.join("debug", ".cargo-lock"), path.join("release", ".cargo-lock")]) {
+					fs.rmSync(path.join(slotTarget, rel), { force: true });
+				}
+				return slotTarget;
+			}
+			// Clean partial directory on fallback
+			fs.rmSync(slotTarget, { recursive: true, force: true });
+		}
+		// Non-macOS or cross-volume fallback: share seedDir rather than cold-compiling per slot
+		return seedDir;
+	}
+
+	fs.mkdirSync(slotTarget, { recursive: true });
+	return slotTarget;
 }
 
 export interface ExtractedPatch {
@@ -216,7 +253,10 @@ export class WorktreePool {
 	}
 
 	/** Allocate `count` isolated detached worktrees sharing one verified canonical baseline commit. */
-	async allocateSlots(count: number): Promise<ManagedWorktree[]> {
+	async allocateSlots(count: number, options?: { cargoTargetSeedDir?: string }): Promise<ManagedWorktree[]> {
+		const isCargoRepo = fs.existsSync(path.join(this.repoRoot, "Cargo.toml"));
+		const seedDir = options?.cargoTargetSeedDir ?? process.env.CARGO_TARGET_DIR;
+
 		for (let slot = this.worktrees.length; slot < count; slot++) {
 			const dir = path.join(this.tempRoot, `slot-${slot}`);
 			const buildDir = path.join(this.tempRoot, `build-${slot}`);
@@ -267,10 +307,14 @@ export class WorktreePool {
 				this.canonicalBaseCommit = rev.stdout.trim();
 			}
 
+			const realBuildDir = fs.realpathSync(buildDir);
+			const cargoTargetDir = isCargoRepo ? prepareSlotCargoTarget(seedDir, realBuildDir) : undefined;
+
 			this.worktrees.push({
 				slot,
 				dir: fs.realpathSync(dir),
-				buildDir: fs.realpathSync(buildDir),
+				buildDir: realBuildDir,
+				...(cargoTargetDir ? { cargoTargetDir } : {}),
 				baseCommit: this.canonicalBaseCommit,
 			});
 		}
@@ -304,6 +348,18 @@ export class WorktreePool {
 			return ap.exitCode === 0;
 		}
 		return true;
+	}
+
+	/** Apply an additional unified patch (e.g. a sibling's test-only diff) onto an already-prepared slot. */
+	async applyExtraDiff(wt: ManagedWorktree, extraDiff: string): Promise<boolean> {
+		if (!extraDiff || !extraDiff.trim()) return true;
+		try {
+			await this.verifyWorktreeBoundary(wt);
+		} catch {
+			return false;
+		}
+		const ap = await runGit(wt.dir, ["apply", "--binary", "--whitespace=nowarn", "-"], extraDiff);
+		return ap.exitCode === 0;
 	}
 
 	/**

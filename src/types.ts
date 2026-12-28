@@ -95,6 +95,25 @@ export interface PromptComponentOverrides {
 	judge?: string;
 }
 
+export type ArchiveMode =
+	| "static"
+	| "sliding"
+	| "progressive"
+	| "unstructured"
+	| "semantic_classifier"
+	| "worker_self_place";
+
+export type IslandSchedulerMode = "static" | "bandit";
+
+export type CellFillMode =
+	| "none"
+	| "explicit_grid"
+	| "anti_collision"
+	| "diagnostic_triangulation"
+	| "scout_hypotheses"
+	| "hypotheses_anti_collision"
+	| "adversarial_tests";
+
 export interface EvolutionConfig {
 	/** Number of parallel forked workers per generation (1..8). */
 	branches: number;
@@ -114,6 +133,24 @@ export interface EvolutionConfig {
 	stallMetaPrompt: boolean;
 	/** Optional custom MAP-Elites axes (defaults to budget-aware 2x2 or preset axes). */
 	axes?: AxisSpec[];
+	/** Archive partitioning mode (default: `"static"` fixed axes). */
+	archiveMode?: ArchiveMode;
+	/** Target cell cap for unstructured / semantic archive modes (default: 4). */
+	targetCells?: number;
+	/** Multi-island worker allocation scheduler (default: `"static"` round-robin). */
+	islandScheduler?: IslandSchedulerMode;
+	/** Active cell-filling / generation steering strategy (default: `"none"`). */
+	cellFillMode?: CellFillMode;
+	/** Disqualify test-only diffs (0 prod files edited) in bugfix mode + smooth churn tie-break past 200 LOC. */
+	enforceProdEditForBugfix?: boolean;
+	/** Number of finalists passed to the final Judge (default: 3). */
+	judgeFinalists?: number;
+	/** Run a cross-testing tournament (each finalist's prod patch vs siblings' test diffs) before final judging. */
+	crossTestJudge?: boolean;
+	/** Run a read-only Agentic Repo-Grounded Rubric verifier in parallel with cross-testing before final judging (J23). */
+	agenticRubricJudge?: boolean;
+	/** Max read-only turns for the Agentic Rubric verifier (default: 5). */
+	agenticRubricTurns?: number;
 	/** Optional deterministic PRNG seed for reproducible rank-sampling benchmarks. */
 	rngSeed?: number;
 }
@@ -131,6 +168,8 @@ export interface VerificationConfig {
 	benchGoal?: "higher" | "lower";
 	/** Per-command timeout in milliseconds. */
 	timeoutMs: number;
+	/** Optional warm Cargo target directory cloned via APFS CoW per worker slot to avoid `.cargo-lock` contention. */
+	cargoTargetSeedDir?: string;
 }
 
 export interface RepoSwarmConfig {
@@ -145,6 +184,7 @@ export interface RepoSwarmConfig {
 		benchMetricRegex?: string;
 		benchGoal?: "higher" | "lower";
 		timeoutMs?: number;
+		cargoTargetSeedDir?: string;
 	};
 	constraints?: string[];
 	focusPaths?: string[];
@@ -211,8 +251,12 @@ export interface SwarmConfig {
 	testTimeoutMs: number;
 	/** How to construct the shared conversation trunk before forking. */
 	trunkMode: TrunkMode;
-	/** Optional model override (`provider/id` or fuzzy pattern); inherits active Pi model if omitted. */
+	/** Optional model override (`provider/id` or fuzzy pattern) for Coordinator (Scout/Meta/Classifier) and default role; inherits active Pi model if omitted. */
 	modelOverride?: string;
+	/** Optional model override specifically for Implementor workers (and Variant B self-placement); defaults to `modelOverride`. */
+	workerModelOverride?: string;
+	/** Optional model override specifically for the Final Judge; defaults to `modelOverride`. */
+	judgeModelOverride?: string;
 	/** Optional thinking level override; inherits active Pi thinking level if omitted. */
 	thinkingOverride?: ThinkingLevel;
 	/** Auto-apply winning patch into the user's working tree without prompting. */
