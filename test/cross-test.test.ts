@@ -4,10 +4,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
+import { IslandPopulation } from "../src/archive.ts";
 import { DEFAULT_EVOLUTION_CONFIG } from "../src/config.ts";
 import {
 	countDiffChangedLines,
 	formatCrossTestTournamentSummary,
+	rankFinalistsByCrossTest,
 	runCrossTestTournament,
 	splitDiffProdAndTest,
 } from "../src/cross-test.ts";
@@ -306,4 +308,157 @@ test("countDiffChangedLines isolates prod-only churn and cross-test summary surf
 	assert.ok(summary.includes("error[E0599]"));
 	assert.equal(summary.includes("real_incomplete"), false);
 	assert.equal(summary.includes("real_complete"), false);
+});
+
+test("topForCrossTest + rankFinalistsByCrossTest prevent short-diff bias from evicting complete fixes at E=24", () => {
+	const pop = new IslandPopulation(1);
+	const makeElite = (
+		id: string,
+		gen: number,
+		fitness: number,
+		nicheKey: string,
+		prodLines: number,
+		testLines: number,
+	): CandidateElite => {
+		const prodBody = Array.from({ length: prodLines }, (_, i) => `+let p_${id}_${i} = ${i};`).join("\n");
+		const testBody =
+			testLines > 0
+				? [
+						"diff --git a/tests/integration.rs b/tests/integration.rs",
+						"--- a/tests/integration.rs",
+						"+++ b/tests/integration.rs",
+						"@@ -1 +1 @@",
+						...Array.from({ length: testLines }, (_, i) => `+fn t_${id}_${i}() {}`),
+					].join("\n")
+				: "";
+		const diff = [
+			"diff --git a/src/lib.rs b/src/lib.rs",
+			"--- a/src/lib.rs",
+			"+++ b/src/lib.rs",
+			"@@ -1 +1 @@",
+			prodBody,
+			testBody,
+			"",
+		].join("\n");
+		return {
+			id,
+			islandId: 0,
+			branchName: "b",
+			generation: gen,
+			operator: gen === 0 ? "seed" : "depth_exploit",
+			parents: [],
+			strategyPrompt: "s",
+			diff,
+			fingerprint: `fp_${id}`,
+			filesTouched: testLines > 0 ? ["src/lib.rs", "tests/integration.rs"] : ["src/lib.rs"],
+			churnLoc: prodLines + testLines,
+			gate: {
+				executed: true,
+				compiled: true,
+				passed: true,
+				exitCode: 0,
+				testsPassedCount: 10,
+				testsFailedCount: 0,
+				durationMs: 10,
+				outputTail: "",
+			},
+			fitness,
+			niche: { bins: [{ axisId: "semantic", binId: nicheKey }], key: `semantic=${nicheKey}` },
+			summary: "",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+			wallMs: 100,
+		};
+	};
+
+	// Insert 12 short superficial passing fixes (higher fitness: 998..987) across 4 cells
+	for (let i = 0; i < 12; i++) {
+		pop.insert(makeElite(`short_${i}`, i % 2, 998 - i, `cell_${(i % 4) + 1}`, 10 + i, 0));
+	}
+	// Insert 1 comprehensive Gen-3 fix with thorough tests (lower static fitness=975 due to larger prod fix!)
+	const trueSolver = makeElite("g3_complete_solver", 3, 975, "cell_1", 70, 40);
+	pop.insert(trueSolver);
+
+	// Old topForSelection(5) drops g3_complete_solver completely because 12 shorter patches outscore it!
+	const oldTop5 = pop.topForSelection(5);
+	assert.equal(oldTop5.some((c) => c.id === "g3_complete_solver"), false);
+
+	// New topForCrossTest(10) reserves spectrum slots and INCLUDES g3_complete_solver!
+	const ctPool = pop.topForCrossTest(10);
+	assert.equal(ctPool.length, 10);
+	assert.equal(ctPool.some((c) => c.id === "g3_complete_solver"), true);
+
+	// Simulate Cross-Test tournament where g3_complete_solver's integration test triggers E0599 on all short patches
+	const byId = new Map();
+	const cells = [];
+	for (const c of ctPool) {
+		if (c.id === "g3_complete_solver") {
+			byId.set(c.id, {
+				candidateId: c.id,
+				siblingPassed: 4,
+				siblingFailed: 0,
+				siblingIncompatible: 0,
+				publicCompileErrors: 0,
+				failures: [],
+				incompatibleDetails: [],
+			});
+		} else {
+			byId.set(c.id, {
+				candidateId: c.id,
+				siblingPassed: 3,
+				siblingFailed: 0,
+				siblingIncompatible: 1,
+				publicCompileErrors: 1,
+				failures: [],
+				incompatibleDetails: [
+					{
+						fromIds: ["g3_complete_solver"],
+						detail: "error[E0599]: no associated function `disabled_by_cfg_attr`",
+						isIntegrationSuite: true,
+					},
+				],
+			});
+			cells.push({
+				candidateId: c.id,
+				suiteAuthorIds: ["g3_complete_solver"],
+				outcome: "compile_incompatible" as const,
+				failureDetail: "error[E0599]: no associated function `disabled_by_cfg_attr`",
+				isIntegrationSuite: true,
+			});
+		}
+	}
+
+	const rankedTop5 = rankFinalistsByCrossTest(
+		ctPool,
+		{ uniqueSuites: 4, pairsExecuted: 36, wallMs: 100, byCandidateId: byId, cells },
+		5,
+	);
+	assert.equal(rankedTop5.length, 5);
+	// g3_complete_solver rises straight to #1 despite having the LOWEST static fitness (975)!
+	assert.equal(rankedTop5[0].id, "g3_complete_solver");
+
+	// Also verify eliminated sibling IDs never leak in formatCrossTestTournamentSummary
+	const masked = formatCrossTestTournamentSummary(
+		{
+			uniqueSuites: 2,
+			pairsExecuted: 2,
+			wallMs: 10,
+			cells: [],
+			byCandidateId: new Map([
+				[
+					"kept_a",
+					{
+						candidateId: "kept_a",
+						siblingPassed: 0,
+						siblingFailed: 1,
+						siblingIncompatible: 0,
+						failures: [{ fromIds: ["eliminated_secret_id"], detail: "FAILED edge_case" }],
+					},
+				],
+			]),
+		},
+		["kept_a"],
+		new Map([["kept_a", "Candidate_A"]]),
+	);
+	assert.ok(masked.includes("an archive sibling"));
+	assert.equal(masked.includes("eliminated_secret_id"), false);
 });

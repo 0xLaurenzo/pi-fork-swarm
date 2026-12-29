@@ -39,7 +39,9 @@ import {
 } from "./cell-fill.ts";
 import {
 	countDiffChangedLines,
+	type CrossTestTournamentResult,
 	formatCrossTestTournamentSummary,
+	rankFinalistsByCrossTest,
 	runCrossTestTournament,
 	splitDiffProdAndTest,
 } from "./cross-test.ts";
@@ -1242,54 +1244,37 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 		// ------------------------------------------------------------------
 		if (signal?.aborted) aborted = true;
 
-		const finalists = population.topForSelection(judgeFinalistsCount);
+		const useCrossTest = Boolean(config.evolution.crossTestJudge) && Boolean(effectiveVerification.testCommand);
+		const useAgenticRubric = Boolean(config.evolution.agenticRubricJudge);
+		const crossTestPoolSize = Math.max(judgeFinalistsCount * 2, 10);
+		const initialPool = useCrossTest
+			? population.topForCrossTest(crossTestPoolSize)
+			: population.topForSelection(judgeFinalistsCount);
+		let finalists = initialPool.slice(0, judgeFinalistsCount);
 		let winner: CandidateElite | null = null;
 		let selectionMethod: SwarmResult["selectionMethod"] = "none";
 		let judgeReasoning = "";
 		let judgeError: string | undefined;
 
 		if (!aborted) {
-			if (finalists.length === 1) {
-				winner = finalists[0];
+			if (initialPool.length === 1) {
+				winner = initialPool[0];
 				selectionMethod = "sole_elite";
-			} else if (finalists.length >= 2) {
+			} else if (initialPool.length >= 2) {
 				const isBlindJudge = promptPack.judge.id === "judge.blind_tournament.v1";
-				const useCrossTest = Boolean(config.evolution.crossTestJudge) && Boolean(effectiveVerification.testCommand);
-				const useAgenticRubric = Boolean(config.evolution.agenticRubricJudge);
 				const rubricTurns = Math.max(1, Math.min(12, config.evolution.agenticRubricTurns ?? 5));
 
-				// Deterministically shuffle finalist presentation order for blind judging (de-anchoring).
-				const presentedFinalists = [...finalists];
-				if (isBlindJudge) {
-					for (let i = presentedFinalists.length - 1; i > 0; i--) {
-						const j = Math.floor(rng() * (i + 1));
-						[presentedFinalists[i], presentedFinalists[j]] = [presentedFinalists[j], presentedFinalists[i]];
-					}
-				}
-
-				const choiceLabels = isBlindJudge
-					? presentedFinalists.map((_, i) => `Candidate_${String.fromCharCode(65 + i)}`)
-					: presentedFinalists.map((c) => c.id);
-				const labelById = new Map<string, string>(
-					presentedFinalists.map((c, i) => [c.id, choiceLabels[i]]),
-				);
-				const candidateByChoiceLabel = new Map<string, CandidateElite>(
-					presentedFinalists.map((c, i) => [choiceLabels[i], c]),
-				);
-
-				finalistIds = presentedFinalists.map((c) => c.id);
-				if (isBlindJudge) {
-					blindMap = Object.fromEntries(presentedFinalists.map((c, i) => [choiceLabels[i], c.id]));
-				}
-
-				// J23: Run sibling Cross-Testing Tournament AND read-only Agentic Rubric Verifier in PARALLEL
-				// when >=2 worktrees exist (worktrees[0] is reset clean & dedicated to read-only rubric inspection;
-				// worktrees.slice(1) execute candidate patches & sibling tests with zero filesystem contention).
-				const runCrossTestPhase = async (crossWorktrees: typeof worktrees): Promise<string | undefined> => {
+				// J23 Cross-Test-First: Run sibling Cross-Testing Tournament across the broader
+				// spectrum-diverse pool (`initialPool`, up to 10 passing candidates) IN PARALLEL
+				// with the read-only Agentic Rubric Verifier, then rank by hard execution evidence
+				// BEFORE shrinking to `judgeFinalistsCount` (5) for the blind Final Judge!
+				const runCrossTestPhase = async (
+					crossWorktrees: typeof worktrees,
+				): Promise<CrossTestTournamentResult | undefined> => {
 					if (!useCrossTest || crossWorktrees.length === 0) return undefined;
 					const ctT0 = Date.now();
 					const tournament = await runCrossTestTournament({
-						finalists: presentedFinalists,
+						finalists: initialPool,
 						pool,
 						worktrees: crossWorktrees,
 						repoRoot,
@@ -1321,11 +1306,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 							siblingFailures,
 							incompatibleRuns,
 						};
-						return formatCrossTestTournamentSummary(
-							tournament,
-							presentedFinalists.map((c) => c.id),
-							labelById,
-						);
+						return tournament;
 					}
 					return undefined;
 				};
@@ -1369,35 +1350,35 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					return { rubricTrunk: nextTrunk, rubricContext: rubricText };
 				};
 
-				let crossTestSummary: string | undefined;
+				let crossTestTournament: CrossTestTournamentResult | undefined;
 				let rubricTrunk: TrunkSnapshot = trunk;
 				let rubricContext: string | undefined;
 
 				if (useCrossTest && useAgenticRubric) {
 					onProgress?.({
 						phase: "judge",
-						message: `J23 Judge: running cross-test tournament ∥ repo-grounded rubric verifier (${presentedFinalists.length} finalists)...`,
+						message: `J23 Judge: running cross-test tournament (${initialPool.length} pool) ∥ repo-grounded rubric verifier...`,
 					});
 					if (worktrees.length >= 2) {
 						const [ct, rub] = await Promise.all([
 							runCrossTestPhase(worktrees.slice(1)),
 							runAgenticRubricPhase(),
 						]);
-						crossTestSummary = ct;
+						crossTestTournament = ct;
 						rubricTrunk = rub.rubricTrunk;
 						rubricContext = rub.rubricContext;
 					} else {
 						const rub = await runAgenticRubricPhase();
 						rubricTrunk = rub.rubricTrunk;
 						rubricContext = rub.rubricContext;
-						if (!aborted) crossTestSummary = await runCrossTestPhase(worktrees);
+						if (!aborted) crossTestTournament = await runCrossTestPhase(worktrees);
 					}
 				} else if (useCrossTest) {
 					onProgress?.({
 						phase: "judge",
-						message: `Cross-testing ${presentedFinalists.length} finalists across sibling test suites...`,
+						message: `Cross-testing ${initialPool.length} candidates across sibling test suites...`,
 					});
-					crossTestSummary = await runCrossTestPhase(worktrees);
+					crossTestTournament = await runCrossTestPhase(worktrees);
 				} else if (useAgenticRubric) {
 					onProgress?.({
 						phase: "judge",
@@ -1407,6 +1388,43 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					rubricTrunk = rub.rubricTrunk;
 					rubricContext = rub.rubricContext;
 				}
+
+				// Shrink to top `judgeFinalistsCount` using hard Cross-Test execution evidence when available!
+				finalists = crossTestTournament
+					? rankFinalistsByCrossTest(initialPool, crossTestTournament, judgeFinalistsCount)
+					: population.topForSelection(judgeFinalistsCount);
+
+				// Deterministically shuffle finalist presentation order for blind judging (de-anchoring).
+				const presentedFinalists = [...finalists];
+				if (isBlindJudge) {
+					for (let i = presentedFinalists.length - 1; i > 0; i--) {
+						const j = Math.floor(rng() * (i + 1));
+						[presentedFinalists[i], presentedFinalists[j]] = [presentedFinalists[j], presentedFinalists[i]];
+					}
+				}
+
+				const choiceLabels = isBlindJudge
+					? presentedFinalists.map((_, i) => `Candidate_${String.fromCharCode(65 + i)}`)
+					: presentedFinalists.map((c) => c.id);
+				const labelById = new Map<string, string>(
+					presentedFinalists.map((c, i) => [c.id, choiceLabels[i]]),
+				);
+				const candidateByChoiceLabel = new Map<string, CandidateElite>(
+					presentedFinalists.map((c, i) => [choiceLabels[i], c]),
+				);
+
+				finalistIds = presentedFinalists.map((c) => c.id);
+				if (isBlindJudge) {
+					blindMap = Object.fromEntries(presentedFinalists.map((c, i) => [choiceLabels[i], c.id]));
+				}
+
+				const crossTestSummary = crossTestTournament
+					? formatCrossTestTournamentSummary(
+							crossTestTournament,
+							presentedFinalists.map((c) => c.id),
+							labelById,
+						)
+					: undefined;
 
 				if (!aborted) {
 					onProgress?.({

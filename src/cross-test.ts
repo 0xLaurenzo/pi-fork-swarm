@@ -23,6 +23,8 @@ export interface CrossTestCellResult {
 	suiteAuthorIds: string[];
 	outcome: CrossTestCellOutcome;
 	failureDetail?: string;
+	/** True when the sibling test suite only modifies integration test files (`tests/`), indicating public-API usage. */
+	isIntegrationSuite?: boolean;
 }
 
 export interface CrossTestCandidateSummary {
@@ -30,8 +32,10 @@ export interface CrossTestCandidateSummary {
 	siblingPassed: number;
 	siblingFailed: number;
 	siblingIncompatible: number;
+	/** Count of compile errors against sibling integration test suites (`tests/`), indicating public-API/macro compile defects. */
+	publicCompileErrors?: number;
 	failures: Array<{ fromIds: string[]; detail: string }>;
-	incompatibleDetails?: Array<{ fromIds: string[]; detail: string }>;
+	incompatibleDetails?: Array<{ fromIds: string[]; detail: string; isIntegrationSuite?: boolean }>;
 }
 
 /**
@@ -135,6 +139,14 @@ interface UniqueTestSuite {
 	fingerprint: string;
 	testDiff: string;
 	authorIds: string[];
+	testLoc: number;
+	isIntegrationSuite: boolean;
+}
+
+/** True if all files in a test diff live in an integration test directory (`tests/`, `__tests__/`, `test/`), i.e. public-API tests. */
+function isPublicIntegrationTestSuite(testFiles: readonly string[]): boolean {
+	if (testFiles.length === 0) return false;
+	return testFiles.every((f) => /(^|\/)(tests|__tests__|test)\//i.test(f));
 }
 
 /**
@@ -146,9 +158,11 @@ export async function runCrossTestTournament(options: {
 	worktrees: readonly ManagedWorktree[];
 	repoRoot: string;
 	verification: VerificationConfig;
+	/** Optional cap on unique sibling test suites executed (defaults to 8, preferring largest suites first). */
+	maxUniqueSuites?: number;
 	signal?: AbortSignal;
 }): Promise<CrossTestTournamentResult> {
-	const { finalists, pool, worktrees, repoRoot, verification, signal } = options;
+	const { finalists, pool, worktrees, repoRoot, verification, maxUniqueSuites = 8, signal } = options;
 	const t0 = Date.now();
 
 	const byCandidateId = new Map<string, CrossTestCandidateSummary>();
@@ -158,6 +172,7 @@ export async function runCrossTestTournament(options: {
 			siblingPassed: 0,
 			siblingFailed: 0,
 			siblingIncompatible: 0,
+			publicCompileErrors: 0,
 			failures: [],
 			incompatibleDetails: [],
 		});
@@ -179,11 +194,23 @@ export async function runCrossTestTournament(options: {
 		if (existing) {
 			existing.authorIds.push(c.id);
 		} else {
-			suiteByFp.set(fp, { fingerprint: fp, testDiff: sp.testDiff, authorIds: [c.id] });
+			suiteByFp.set(fp, {
+				fingerprint: fp,
+				testDiff: sp.testDiff,
+				authorIds: [c.id],
+				testLoc: countDiffChangedLines(sp.testDiff),
+				isIntegrationSuite: isPublicIntegrationTestSuite(sp.testFiles),
+			});
 		}
 	}
 
-	const uniqueSuites = [...suiteByFp.values()];
+	const allUniqueSuites = [...suiteByFp.values()].sort(
+		(a, b) =>
+			Number(b.isIntegrationSuite) - Number(a.isIntegrationSuite) ||
+			b.testLoc - a.testLoc ||
+			a.fingerprint.localeCompare(b.fingerprint),
+	);
+	const uniqueSuites = maxUniqueSuites > 0 ? allUniqueSuites.slice(0, maxUniqueSuites) : allUniqueSuites;
 	if (uniqueSuites.length === 0) {
 		return { uniqueSuites: 0, pairsExecuted: 0, wallMs: Date.now() - t0, byCandidateId, cells: [] };
 	}
@@ -275,6 +302,7 @@ export async function runCrossTestTournament(options: {
 					suiteAuthorIds: job.suite.authorIds,
 					outcome: "compile_incompatible",
 					failureDetail: extractCompileErrorDetail(gate.outputTail),
+					isIntegrationSuite: job.suite.isIntegrationSuite,
 				};
 			} else {
 				const detail =
@@ -315,10 +343,14 @@ export async function runCrossTestTournament(options: {
 		} else if (cell.outcome === "compile_incompatible" || cell.outcome === "apply_conflict") {
 			summary.siblingIncompatible++;
 			if (cell.outcome === "compile_incompatible" && cell.failureDetail) {
+				if (cell.isIntegrationSuite) {
+					summary.publicCompileErrors = (summary.publicCompileErrors ?? 0) + 1;
+				}
 				if (!summary.incompatibleDetails) summary.incompatibleDetails = [];
 				summary.incompatibleDetails.push({
 					fromIds: cell.suiteAuthorIds,
 					detail: cell.failureDetail,
+					isIntegrationSuite: cell.isIntegrationSuite,
 				});
 			}
 		}
@@ -334,6 +366,95 @@ export async function runCrossTestTournament(options: {
 }
 
 /**
+ * Rank a broader pre-tournament candidate pool using hard Cross-Test execution evidence
+ * BEFORE shrinking to `maxFinalists` for the LLM Judge.
+ *
+ * Priority order (Bitter-Lesson execution evidence first, never short-diff bias):
+ *   1. Fewest runtime `TEST_FAIL`s (`siblingFailed` ascending)
+ *   2. Fewest public integration-test compile errors (`publicCompileErrors` ascending)
+ *   3. Most sibling test suites passed (`siblingPassed` descending)
+ *   4. Discriminator bonus: candidate's own test suite exposed a `TEST_FAIL` or public
+ *      integration-test compile error on at least 1 other candidate (while itself passing!)
+ *   5. Distinct MAP-Elites niche diversity (keep one leader per semantic cell before duplicates)
+ *   6. Tie-breaker: fitness descending, then ID.
+ */
+export function rankFinalistsByCrossTest(
+	candidates: readonly CandidateElite[],
+	tournament: CrossTestTournamentResult,
+	maxFinalists: number,
+): CandidateElite[] {
+	if (candidates.length <= maxFinalists || tournament.pairsExecuted === 0) {
+		return candidates.slice(0, maxFinalists);
+	}
+
+	// Track which candidate authors wrote a test suite that exposed a behavioral or public-API defect in a sibling
+	const discriminatorKills = new Map<string, number>();
+	for (const cell of tournament.cells) {
+		const isStrongKill =
+			cell.outcome === "test_fail" ||
+			(cell.outcome === "compile_incompatible" && Boolean(cell.isIntegrationSuite) && Boolean(cell.failureDetail));
+		if (!isStrongKill) continue;
+		for (const authorId of cell.suiteAuthorIds) {
+			discriminatorKills.set(authorId, (discriminatorKills.get(authorId) ?? 0) + 1);
+		}
+	}
+
+	const scoreOf = (c: CandidateElite) => {
+		const s = tournament.byCandidateId.get(c.id);
+		const failed = s?.siblingFailed ?? 0;
+		const pubCompile = s?.publicCompileErrors ?? 0;
+		const passed = s?.siblingPassed ?? 0;
+		const kills = failed === 0 ? (discriminatorKills.get(c.id) ?? 0) : 0;
+		return { failed, pubCompile, passed, kills };
+	};
+
+	const sorted = [...candidates].sort((a, b) => {
+		const sa = scoreOf(a);
+		const sb = scoreOf(b);
+		if (sa.failed !== sb.failed) return sa.failed - sb.failed;
+		if (sa.pubCompile !== sb.pubCompile) return sa.pubCompile - sb.pubCompile;
+		if (sb.passed !== sa.passed) return sb.passed - sa.passed;
+		if (sb.kills !== sa.kills) return sb.kills - sa.kills;
+		return b.fitness - a.fitness || a.id.localeCompare(b.id);
+	});
+
+	// Preserve niche diversity among tied top survivors while always keeping strict execution leaders first
+	const picked: CandidateElite[] = [];
+	const seenIds = new Set<string>();
+	const seenNiches = new Set<string>();
+
+	// First pass: always keep any candidate that strictly discriminated (killed a sibling) and has 0 failures
+	for (const c of sorted) {
+		if (picked.length >= maxFinalists) break;
+		const s = scoreOf(c);
+		if (s.failed === 0 && s.pubCompile === 0 && s.kills > 0 && !seenIds.has(c.id)) {
+			seenIds.add(c.id);
+			seenNiches.add(c.niche.key);
+			picked.push(c);
+		}
+	}
+
+	// Second pass: best survivor from each distinct semantic niche
+	for (const c of sorted) {
+		if (picked.length >= maxFinalists) break;
+		if (seenIds.has(c.id) || seenNiches.has(c.niche.key)) continue;
+		seenIds.add(c.id);
+		seenNiches.add(c.niche.key);
+		picked.push(c);
+	}
+
+	// Third pass: fill remaining slots strictly by execution rank
+	for (const c of sorted) {
+		if (picked.length >= maxFinalists) break;
+		if (seenIds.has(c.id)) continue;
+		seenIds.add(c.id);
+		picked.push(c);
+	}
+
+	return picked.slice(0, maxFinalists);
+}
+
+/**
  * Format cross-testing tournament evidence for the Final Judge prompt using `labelById`
  * (anonymous `Candidate A`, `Candidate B`, ... labels when blind judging is active).
  */
@@ -345,6 +466,11 @@ export function formatCrossTestTournamentSummary(
 	if (tournament.uniqueSuites === 0 || tournament.pairsExecuted === 0) {
 		return "";
 	}
+
+	const formatAuthors = (fromIds: readonly string[]): string => {
+		const labels = fromIds.map((fid) => labelById.get(fid) ?? "an archive sibling");
+		return [...new Set(labels)].join("/");
+	};
 
 	const lines: string[] = [
 		`Cross-Testing Tournament Results (${tournament.uniqueSuites} unique sibling test suite(s), ${tournament.pairsExecuted} cross-evaluations):`,
@@ -365,12 +491,10 @@ export function formatCrossTestTournamentSummary(
 			(sum.siblingIncompatible > 0 ? ` (${sum.siblingIncompatible} incompatible/skipped)` : "");
 		lines.push(statusLine);
 		for (const f of sum.failures.slice(0, 3)) {
-			const fromLabels = f.fromIds.map((fid) => labelById.get(fid) ?? fid).join("/");
-			lines.push(`    * FAILED suite from ${fromLabels}: ${f.detail}`);
+			lines.push(`    * FAILED suite from ${formatAuthors(f.fromIds)}: ${f.detail}`);
 		}
 		for (const inc of (sum.incompatibleDetails ?? []).slice(0, 2)) {
-			const fromLabels = inc.fromIds.map((fid) => labelById.get(fid) ?? fid).join("/");
-			lines.push(`    * COMPILE_INCOMPATIBLE suite from ${fromLabels}: ${inc.detail}`);
+			lines.push(`    * COMPILE_INCOMPATIBLE suite from ${formatAuthors(inc.fromIds)}: ${inc.detail}`);
 		}
 	}
 

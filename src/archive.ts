@@ -15,6 +15,7 @@
 
 import { createHash } from "node:crypto";
 import { classifyNicheWithAxes } from "./axes.ts";
+import { countDiffChangedLines, splitDiffProdAndTest } from "./cross-test.ts";
 import { getTaskPreset } from "./prompts/presets.ts";
 import type { FitnessWeights } from "./prompts/types.ts";
 import type { AxisSpec, CandidateElite, NicheKey, SeedSpec, TestGateResult, VerificationConfig } from "./types.ts";
@@ -596,5 +597,108 @@ export class IslandPopulation {
 			}
 		}
 		return picked.slice(0, k);
+	}
+
+	/**
+	 * Select a broader spectrum-diverse candidate pool (default up to `maxPool = 10`) for
+	 * Cross-Test-first execution screening BEFORE shrinking to `judgeFinalists`.
+	 *
+	 * Prevents scalar churn penalties (`-prodChurnLoc`) from crowding out slightly larger,
+	 * more complete fixes at higher eval budgets (`E=12..24`):
+	 *   - When `uniquePassing <= maxPool`, returns ALL unique passing candidates.
+	 *   - When `uniquePassing > maxPool`, reserves slots for BOTH distinct compact cell elites
+	 *     AND test-rich / late-generation / comprehensive candidates across the churn spectrum.
+	 */
+	topForCrossTest(maxPool = 10): CandidateElite[] {
+		if (maxPool <= 0) return [];
+		const rawPool = this.allPassing.length > 0 ? this.allPassing : this.allCandidates;
+		// Deduplicate globally by fingerprint (keeping highest-fitness instance)
+		const byFp = new Map<string, CandidateElite>();
+		for (const c of rawPool) {
+			const prev = byFp.get(c.fingerprint);
+			if (!prev || c.fitness > prev.fitness || (c.fitness === prev.fitness && c.generation > prev.generation)) {
+				byFp.set(c.fingerprint, c);
+			}
+		}
+		const uniqueAll = [...byFp.values()];
+		if (uniqueAll.length <= maxPool) {
+			return uniqueAll.sort((a, b) => b.fitness - a.fitness || a.id.localeCompare(b.id));
+		}
+
+		const picked: CandidateElite[] = [];
+		const seenFp = new Set<string>();
+		const seenRoots = new Set<string>();
+		const add = (c: CandidateElite) => {
+			if (picked.length >= maxPool || seenFp.has(c.fingerprint)) return;
+			seenFp.add(c.fingerprint);
+			seenRoots.add(this.rootLineageId(c.id));
+			picked.push(c);
+		};
+
+		// Reserve dedicated slots for comprehensive / test-rich / late-generation fixes so
+		// compact cell elites + root lineages can NEVER crowd out larger complete solutions.
+		const comprehensiveReserve = maxPool >= 4 ? Math.max(2, Math.floor(maxPool * 0.3)) : 0;
+		const compactAndRootCap = Math.max(1, maxPool - comprehensiveReserve);
+
+		// 1. Distinct active MAP-Elites cell elites (within compactAndRootCap)
+		const cellCap = Math.min(compactAndRootCap, Math.max(1, Math.ceil(maxPool * 0.6)));
+		const cellElites: CandidateElite[] = [];
+		const seenCellFp = new Set<string>();
+		for (const isl of this.islands) {
+			for (const e of isl.elites()) {
+				const isPass = e.gate.executed && e.gate.passed;
+				if (this.allPassing.length > 0 && !isPass) continue;
+				if (!seenCellFp.has(e.fingerprint)) {
+					seenCellFp.add(e.fingerprint);
+					cellElites.push(e);
+				}
+			}
+		}
+		cellElites.sort((a, b) => b.fitness - a.fitness || a.id.localeCompare(b.id));
+		for (const e of cellElites.slice(0, cellCap)) add(e);
+
+		// 2. Distinct root lineages not yet represented (still respecting comprehensiveReserve!)
+		const byFitness = uniqueAll
+			.filter((c) => !seenFp.has(c.fingerprint))
+			.sort((a, b) => b.fitness - a.fitness || a.id.localeCompare(b.id));
+		for (const c of byFitness) {
+			if (picked.length >= compactAndRootCap) break;
+			if (!seenRoots.has(this.rootLineageId(c.id))) add(c);
+		}
+
+		// 3. Interleave comprehensive / test-rich / late-generation fixes with remaining top-fitness candidates
+		const metaCache = new Map<string, { testLoc: number; prodLoc: number }>();
+		const getMeta = (c: CandidateElite) => {
+			let m = metaCache.get(c.fingerprint);
+			if (!m) {
+				const sp = splitDiffProdAndTest(c.diff);
+				m = { testLoc: countDiffChangedLines(sp.testDiff), prodLoc: countDiffChangedLines(sp.prodDiff) };
+				metaCache.set(c.fingerprint, m);
+			}
+			return m;
+		};
+		const byComprehensive = uniqueAll
+			.filter((c) => !seenFp.has(c.fingerprint))
+			.sort((a, b) => {
+				const ma = getMeta(a);
+				const mb = getMeta(b);
+				const aHasTest = ma.testLoc > 0 ? 1 : 0;
+				const bHasTest = mb.testLoc > 0 ? 1 : 0;
+				if (bHasTest !== aHasTest) return bHasTest - aHasTest;
+				if (b.generation !== a.generation) return b.generation - a.generation;
+				if (mb.prodLoc !== ma.prodLoc) return mb.prodLoc - ma.prodLoc;
+				return b.fitness - a.fitness || a.id.localeCompare(b.id);
+			});
+
+		let ci = 0;
+		let fi = 0;
+		while (picked.length < maxPool && (ci < byComprehensive.length || fi < byFitness.length)) {
+			while (ci < byComprehensive.length && seenFp.has(byComprehensive[ci].fingerprint)) ci++;
+			if (ci < byComprehensive.length) add(byComprehensive[ci++]);
+			while (fi < byFitness.length && seenFp.has(byFitness[fi].fingerprint)) fi++;
+			if (fi < byFitness.length) add(byFitness[fi++]);
+		}
+
+		return picked.slice(0, maxPool);
 	}
 }
