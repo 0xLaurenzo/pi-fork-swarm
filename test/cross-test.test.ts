@@ -6,6 +6,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { DEFAULT_EVOLUTION_CONFIG } from "../src/config.ts";
 import {
+	countDiffChangedLines,
 	formatCrossTestTournamentSummary,
 	runCrossTestTournament,
 	splitDiffProdAndTest,
@@ -217,6 +218,7 @@ test("swarm-v2 default pack, J23 agentic rubric prompt, and winning production d
 	]);
 	assert.ok(rubricPrompt.includes("5 specific yes/no criteria"));
 	assert.ok(rubricPrompt.includes("R1–R5"));
+	assert.ok(rubricPrompt.includes("existing call sites"));
 	assert.ok(rubricPrompt.includes("Do not break public API"));
 
 	assert.equal(DEFAULT_EVOLUTION_CONFIG.archiveMode, "semantic_classifier");
@@ -226,4 +228,82 @@ test("swarm-v2 default pack, J23 agentic rubric prompt, and winning production d
 	assert.equal(DEFAULT_EVOLUTION_CONFIG.agenticRubricJudge, true);
 	assert.equal(DEFAULT_EVOLUTION_CONFIG.enforceProdEditForBugfix, true);
 	assert.equal(DEFAULT_EVOLUTION_CONFIG.stallMetaPrompt, false);
+});
+
+test("countDiffChangedLines isolates prod-only churn and cross-test summary surfaces compile_incompatible diagnostics", () => {
+	const combined = [
+		"diff --git a/src/macro.rs b/src/macro.rs",
+		"index 111..222 100644",
+		"--- a/src/macro.rs",
+		"+++ b/src/macro.rs",
+		"@@ -1,2 +1,4 @@",
+		"-old_line();",
+		"+new_line_1();",
+		"+new_line_2();",
+		"diff --git a/tests/test_cfg_routers.rs b/tests/test_cfg_routers.rs",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/tests/test_cfg_routers.rs",
+		"@@ -0,0 +1,5 @@",
+		"+#[test]",
+		"+fn test_1() {}",
+		"+fn test_2() {}",
+		"+fn test_3() {}",
+		"+fn test_4() {}",
+		"",
+	].join("\n");
+
+	const split = splitDiffProdAndTest(combined);
+	assert.equal(countDiffChangedLines(split.prodDiff), 3);
+	assert.equal(countDiffChangedLines(split.testDiff), 5);
+	assert.equal(countDiffChangedLines(combined), 8);
+
+	// Verify compile_incompatible diagnostics are surfaced with blind labels (no ID leak)
+	const summary = formatCrossTestTournamentSummary(
+		{
+			uniqueSuites: 2,
+			pairsExecuted: 2,
+			wallMs: 50,
+			cells: [],
+			byCandidateId: new Map([
+				[
+					"real_incomplete",
+					{
+						candidateId: "real_incomplete",
+						siblingPassed: 0,
+						siblingFailed: 0,
+						siblingIncompatible: 1,
+						failures: [],
+						incompatibleDetails: [
+							{
+								fromIds: ["real_complete"],
+								detail: "error[E0599]: no function or associated item named `disabled_by_cfg_attr` found",
+							},
+						],
+					},
+				],
+				[
+					"real_complete",
+					{
+						candidateId: "real_complete",
+						siblingPassed: 1,
+						siblingFailed: 0,
+						siblingIncompatible: 0,
+						failures: [],
+						incompatibleDetails: [],
+					},
+				],
+			]),
+		},
+		["real_incomplete", "real_complete"],
+		new Map([
+			["real_incomplete", "Candidate_A"],
+			["real_complete", "Candidate_B"],
+		]),
+	);
+
+	assert.ok(summary.includes("COMPILE_INCOMPATIBLE suite from Candidate_B"));
+	assert.ok(summary.includes("error[E0599]"));
+	assert.equal(summary.includes("real_incomplete"), false);
+	assert.equal(summary.includes("real_complete"), false);
 });

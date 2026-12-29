@@ -428,6 +428,7 @@ export function buildAgenticRubricPrompt(
 	return [
 		`You are an expert read-only code verifier preparing to judge candidate fixes (${preset.label}).`,
 		"Use `read`, `grep`, `find`, or `ls` (do NOT edit files or run bash) to verify the exact callers, invariants, strict/lenient boundaries, and subtle edge cases in this repository.",
+		"Explicitly inspect existing call sites in this repository for any shared structs, formatters, flags, or helpers involved in the task so your rubric captures exact field/formatting/behavior conventions rather than assuming.",
 		"Then synthesize a concrete, repo-grounded verification rubric: **5 specific yes/no criteria** (R1–R5) that separate a truly complete fix from a superficial or partial one.",
 		"",
 		`Task: ${task}`,
@@ -480,8 +481,8 @@ export const JUDGE_BLIND_TOURNAMENT_V1: PromptComponent<JudgePromptContext> = {
 			...rubricBlock,
 			"",
 			"Judging rules:",
-			"- Inspect BOTH production code changes and test coverage across each full diff.",
-			"- Weight hard execution evidence from the Cross-Testing Tournament (if present) heavily: ONLY an explicit `TEST_FAIL` on a sibling's compiled test suite proves a behavioral defect; `INCOMPATIBLE` merely indicates different helper/API naming and must NEVER be penalized.",
+			"- Inspect BOTH production code changes and test coverage across each full diff (and check that newly added test files are actually registered/runnable by the test harness).",
+			"- Weight hard execution evidence from the Cross-Testing Tournament (if present) heavily: an explicit `TEST_FAIL` on a sibling's compiled test suite proves a runtime behavioral defect; for `INCOMPATIBLE` suites, inspect the compiler error — ignore differing private helper names, but treat compile errors against public APIs, macros, or trait bounds (e.g. `E0599` / `E0277`) as real compile-time evidence.",
 			"- Do NOT reject a candidate solely because it removes, narrows, or alters an existing fallback when that fallback is itself the root cause of the reported bug.",
 			"- Do NOT favor a candidate solely because its diff is shorter when another handles the root cause or edge cases more completely.",
 			...tournamentBlock,

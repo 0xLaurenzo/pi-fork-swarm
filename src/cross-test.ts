@@ -31,6 +31,41 @@ export interface CrossTestCandidateSummary {
 	siblingFailed: number;
 	siblingIncompatible: number;
 	failures: Array<{ fromIds: string[]; detail: string }>;
+	incompatibleDetails?: Array<{ fromIds: string[]; detail: string }>;
+}
+
+/**
+ * Count added/removed lines in a unified git diff (excluding `+++` / `---` file headers).
+ * Used to measure production-only diff churn so thorough regression tests never penalize fitness.
+ */
+export function countDiffChangedLines(diff: string): number {
+	if (!diff || !diff.trim()) return 0;
+	let count = 0;
+	for (const line of diff.split("\n")) {
+		if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) {
+			count++;
+		}
+	}
+	return count;
+}
+
+/** Extract a concise 1-line compiler diagnostic from verification gate output for compile-incompatible suites. */
+function extractCompileErrorDetail(outputTail: string): string | undefined {
+	if (!outputTail) return undefined;
+	const lines = outputTail
+		.split("\n")
+		.map((l) => l.trim())
+		.filter(Boolean);
+	const primary = lines.filter(
+		(l) =>
+			/^error(\[E\d+\])?:/i.test(l) ||
+			/cannot find|not found in|mismatched types|trait bound|TS\d{4}:|SyntaxError|TypeError/i.test(l),
+	);
+	if (primary.length > 0) {
+		return primary.slice(0, 2).join(" | ").slice(0, 220);
+	}
+	const sig = extractFailureSignature(outputTail);
+	return sig ? sig.slice(0, 220) : undefined;
 }
 
 export interface CrossTestTournamentResult {
@@ -124,6 +159,7 @@ export async function runCrossTestTournament(options: {
 			siblingFailed: 0,
 			siblingIncompatible: 0,
 			failures: [],
+			incompatibleDetails: [],
 		});
 	}
 
@@ -238,6 +274,7 @@ export async function runCrossTestTournament(options: {
 					candidateId: job.candidate.id,
 					suiteAuthorIds: job.suite.authorIds,
 					outcome: "compile_incompatible",
+					failureDetail: extractCompileErrorDetail(gate.outputTail),
 				};
 			} else {
 				const detail =
@@ -277,6 +314,13 @@ export async function runCrossTestTournament(options: {
 			});
 		} else if (cell.outcome === "compile_incompatible" || cell.outcome === "apply_conflict") {
 			summary.siblingIncompatible++;
+			if (cell.outcome === "compile_incompatible" && cell.failureDetail) {
+				if (!summary.incompatibleDetails) summary.incompatibleDetails = [];
+				summary.incompatibleDetails.push({
+					fromIds: cell.suiteAuthorIds,
+					detail: cell.failureDetail,
+				});
+			}
 		}
 	}
 
@@ -306,7 +350,7 @@ export function formatCrossTestTournamentSummary(
 		`Cross-Testing Tournament Results (${tournament.uniqueSuites} unique sibling test suite(s), ${tournament.pairsExecuted} cross-evaluations):`,
 		"- Each candidate's production patch was tested against every OTHER candidate's newly written test files.",
 		"- `TEST_FAIL` means the sibling test compiled cleanly against this patch and FAILED (strong behavioral counterexample).",
-		"- `INCOMPATIBLE` means the sibling test failed to apply or compile due to differing helper/API names (NOT a behavioral bug).",
+		"- `INCOMPATIBLE` means the sibling test failed to apply or compile; inspect the compiler error below — differing private helper names are neutral, whereas a compile error on public API / macros / trait bounds (e.g., `E0599` / `E0277`) may indicate a real compile-time defect.",
 		"",
 	];
 
@@ -323,6 +367,10 @@ export function formatCrossTestTournamentSummary(
 		for (const f of sum.failures.slice(0, 3)) {
 			const fromLabels = f.fromIds.map((fid) => labelById.get(fid) ?? fid).join("/");
 			lines.push(`    * FAILED suite from ${fromLabels}: ${f.detail}`);
+		}
+		for (const inc of (sum.incompatibleDetails ?? []).slice(0, 2)) {
+			const fromLabels = inc.fromIds.map((fid) => labelById.get(fid) ?? fid).join("/");
+			lines.push(`    * COMPILE_INCOMPATIBLE suite from ${fromLabels}: ${inc.detail}`);
 		}
 	}
 

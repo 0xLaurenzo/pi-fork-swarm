@@ -37,7 +37,12 @@ import {
 	enumerateGridCells,
 	parseScoutHypotheses,
 } from "./cell-fill.ts";
-import { formatCrossTestTournamentSummary, runCrossTestTournament } from "./cross-test.ts";
+import {
+	countDiffChangedLines,
+	formatCrossTestTournamentSummary,
+	runCrossTestTournament,
+	splitDiffProdAndTest,
+} from "./cross-test.ts";
 import {
 	allocateBanditIslands,
 	buildNeutralClassifierPrompt,
@@ -592,8 +597,11 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						};
 					}
 
+					const diffSplit = splitDiffProdAndTest(diff);
+					const prodChurnLoc = countDiffChangedLines(diffSplit.prodDiff);
+					const fitnessChurnLoc = diffSplit.prodFiles.length > 0 ? prodChurnLoc : churnLoc;
 					const niche = classifyNicheWithAxes({ diff, filesTouched, churnLoc }, activeAxes);
-					const fitness = computeFitness(effectiveGate, churnLoc, preset.fitnessWeights, enforceProdEdit);
+					const fitness = computeFitness(effectiveGate, fitnessChurnLoc, preset.fitnessWeights, enforceProdEdit);
 
 					const elite: CandidateElite = {
 						id: job.id,
