@@ -14,7 +14,7 @@ import {
 	splitDiffProdAndTest,
 } from "../src/cross-test.ts";
 import { isTestOrSnapshotFile } from "../src/dynamic-archive.ts";
-import { parseJudgeChoice } from "../src/helpers.ts";
+import { capAuxThinking, parseJudgeChoice } from "../src/helpers.ts";
 import {
 	buildAgenticRubricPrompt,
 	DEFAULT_PROMPT_PACK_ID,
@@ -461,4 +461,36 @@ test("topForCrossTest + rankFinalistsByCrossTest prevent short-diff bias from ev
 	);
 	assert.ok(masked.includes("an archive sibling"));
 	assert.equal(masked.includes("eliminated_secret_id"), false);
+});
+
+test("Wall-time Issue #11 helpers: capAuxThinking clamps high thinking without raising low, and allocateReadOnlySlot cleans up", async () => {
+	assert.equal(capAuxThinking("max" as any, "low"), "low");
+	assert.equal(capAuxThinking("max" as any, "medium"), "medium");
+	assert.equal(capAuxThinking("high" as any, "medium"), "medium");
+	assert.equal(capAuxThinking("low" as any, "medium"), "low");
+	assert.equal(capAuxThinking("off" as any, "low"), "off");
+	assert.equal(capAuxThinking(undefined, "low"), undefined);
+
+	const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ro-slot-unit-")));
+	let pool: WorktreePool | null = null;
+	try {
+		const repo = path.join(tmp, "repo");
+		fs.mkdirSync(repo, { recursive: true });
+		git(repo, ["init", "-b", "main"]);
+		fs.writeFileSync(path.join(repo, "Cargo.toml"), '[package]\nname = "dummy"\nversion = "0.1.0"\n');
+		git(repo, ["add", "."]);
+		git(repo, ["commit", "-m", "base"]);
+
+		pool = await WorktreePool.create(repo);
+		const ro = await pool.allocateReadOnlySlot();
+		assert.equal(ro.cargoTargetDir, undefined);
+		assert.ok(fs.existsSync(path.join(ro.dir, "Cargo.toml")));
+		const roDir = ro.dir;
+		await pool.dispose();
+		pool = null;
+		assert.equal(fs.existsSync(roDir), false);
+	} finally {
+		if (pool) await pool.dispose();
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
 });

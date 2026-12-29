@@ -83,6 +83,11 @@ export interface TrunkSnapshot {
 	usage: TokenUsageSummary;
 }
 
+export interface ChildSteerHandle {
+	/** Politely steer an in-flight worker to wrap up and clamp remaining turns (never hard-kills). */
+	steer: (message: string, maxRemainingTurns?: number) => void;
+}
+
 export interface ChildRunOptions {
 	repoRoot: string;
 	worktreeDir: string;
@@ -99,6 +104,8 @@ export interface ChildRunOptions {
 	/** Optional per-worker environment overrides injected into `bash` tool executions (e.g. per-slot `CARGO_TARGET_DIR`). */
 	envOverrides?: Record<string, string>;
 	signal?: AbortSignal;
+	/** Optional hook exposing a soft-steer handle for pacing runaway stragglers without hard-killing. */
+	onSteerHandle?: (handle: ChildSteerHandle) => void;
 	onProgress?: (info: { turns: number; lastTool?: string }) => void;
 }
 
@@ -437,9 +444,12 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 	const usage = emptyUsage();
 	let aborted = false;
 	let hitTurnLimit = false;
+	let effectiveMaxTurns = maxTurns;
 	let hasEdited = false;
 	let preEditTurns = 0;
 	let steeredForBudget = false;
+	let steeredExternal = false;
+	let sessionDisposed = false;
 	let errorMsg: string | undefined;
 	let lastTool: string | undefined;
 	const toolCounts: Record<string, number> = {};
@@ -448,6 +458,16 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 	let fileToolMs = 0;
 	// Capture ONLY fresh assistant text produced during THIS invocation (never stale Scout text!).
 	let freshAssistantText = "";
+
+	options.onSteerHandle?.({
+		steer: (message: string, maxRemainingTurns = 2) => {
+			if (steeredExternal || sessionDisposed || aborted || hitTurnLimit) return;
+			steeredExternal = true;
+			steeredForBudget = true;
+			effectiveMaxTurns = Math.min(effectiveMaxTurns, Math.max(usage.turns + 1, usage.turns + maxRemainingTurns));
+			void session.steer(message).catch(() => {});
+		},
+	});
 
 	const onAbort = () => {
 		aborted = true;
@@ -518,10 +538,10 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 					.catch(() => {});
 			}
 		} else if (event.type === "turn_end") {
-			// Enforce maxTurns AFTER the turn's tool calls have finished executing (never before!).
+			// Enforce effectiveMaxTurns AFTER the turn's tool calls have finished executing (never before!).
 			// For single-turn tool-blocked modes (`judge` / `meta_prompt`), only stop if tools were attempted.
 			const hadToolResults = Array.isArray(event.toolResults) && event.toolResults.length > 0;
-			if (usage.turns >= maxTurns && hadToolResults) {
+			if (usage.turns >= effectiveMaxTurns && hadToolResults) {
 				hitTurnLimit = true;
 				void session.abort().catch(() => {});
 			}
@@ -535,6 +555,7 @@ export async function runForkedPiSession(options: ChildRunOptions): Promise<Chil
 			errorMsg = err instanceof Error ? err.message : String(err);
 		}
 	} finally {
+		sessionDisposed = true;
 		unsubscribe();
 		signal?.removeEventListener("abort", onAbort);
 	}

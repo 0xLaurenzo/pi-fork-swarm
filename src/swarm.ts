@@ -55,7 +55,7 @@ import {
 	hasProductionFileEdit,
 	parseCellPlacement,
 } from "./dynamic-archive.ts";
-import { computeCacheHitPct, detectIslandStall, parseJudgeChoice } from "./helpers.ts";
+import { capAuxThinking, computeCacheHitPct, detectIslandStall, parseJudgeChoice } from "./helpers.ts";
 import {
 	buildAgenticRubricPrompt,
 	getPromptComponentIdMap,
@@ -63,9 +63,10 @@ import {
 	resolvePromptPack,
 } from "./prompts/index.ts";
 
-export { computeCacheHitPct, detectIslandStall, parseJudgeChoice };
+export { capAuxThinking, computeCacheHitPct, detectIslandStall, parseJudgeChoice };
 import {
 	addUsage,
+	type ChildSteerHandle,
 	createSwarmModelRuntime,
 	emptyUsage,
 	hasSubstantialLiveContext,
@@ -252,6 +253,20 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 	let finalistIds: string[] | undefined;
 	let blindMap: Record<string, string> | undefined;
 
+	type RubricPhaseOutcome = {
+		rubricTrunk: TrunkSnapshot;
+		rubricContext?: string;
+		usage: TokenUsageSummary;
+		wallMs: number;
+		hitTurnLimit: boolean;
+		aborted: boolean;
+	};
+	const eagerRubricAbort = new AbortController();
+	const onOuterAbortForRubric = () => eagerRubricAbort.abort();
+	signal?.addEventListener("abort", onOuterAbortForRubric, { once: true });
+	let eagerRubricPromise: Promise<RubricPhaseOutcome> | null = null;
+	let eagerRubricConsumed = false;
+
 	try {
 		const worktrees = await pool.allocateSlots(config.branches, {
 			cargoTargetSeedDir: effectiveVerification.cargoTargetSeedDir,
@@ -329,6 +344,68 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			};
 		}
 
+		const classifierThinking = capAuxThinking(thinkingLevel, "low");
+		const auxReasoningThinking = capAuxThinking(thinkingLevel, "medium");
+
+		// Eager Background Agentic Rubric Verifier (Issue #11 wall-time optimization):
+		// Because the 5-turn read-only verifier only inspects clean baseline HEAD off `trunk`,
+		// launch it right after Scout finishes on a lightweight read-only worktree so its ~55s
+		// latency overlaps 100% with hypotheses + Gen 0 and keeps all worker slots free for Cross-Testing.
+		const useAgenticRubricEager = Boolean(config.evolution.agenticRubricJudge);
+		const rubricTurnsConfig = Math.max(1, Math.min(12, config.evolution.agenticRubricTurns ?? 5));
+		if (useAgenticRubricEager && !aborted && !signal?.aborted) {
+			const roSlot = await pool.allocateReadOnlySlot();
+			const rubricPrompt = buildAgenticRubricPrompt(config.task, preset, config.constraints);
+			const rubT0 = Date.now();
+			eagerRubricPromise = runForkedPiSession({
+				repoRoot,
+				worktreeDir: roSlot.dir,
+				modelRuntime,
+				model: judgeModel,
+				thinkingLevel,
+				projectTrusted,
+				mode: "scout",
+				prompt: rubricPrompt,
+				maxTurns: rubricTurnsConfig,
+				trunk,
+				captureBranchEntries: true,
+				signal: eagerRubricAbort.signal,
+			})
+				.then((rubricRes): RubricPhaseOutcome => {
+					const wallMs = Date.now() - rubT0;
+					if (rubricRes.aborted || eagerRubricAbort.signal.aborted || signal?.aborted) {
+						return {
+							rubricTrunk: trunk,
+							usage: rubricRes.usage,
+							wallMs,
+							hitTurnLimit: Boolean(rubricRes.hitTurnLimit),
+							aborted: true,
+						};
+					}
+					const nextTrunk: TrunkSnapshot =
+						!rubricRes.error && rubricRes.fileEntries.length > 0
+							? { ...trunk, fileEntries: rubricRes.fileEntries }
+							: trunk;
+					const rubricText =
+						!rubricRes.error && rubricRes.finalText.trim() ? rubricRes.finalText.trim() : undefined;
+					return {
+						rubricTrunk: nextTrunk,
+						rubricContext: rubricText,
+						usage: rubricRes.usage,
+						wallMs,
+						hitTurnLimit: Boolean(rubricRes.hitTurnLimit),
+						aborted: false,
+					};
+				})
+				.catch((): RubricPhaseOutcome => ({
+					rubricTrunk: trunk,
+					usage: emptyUsage(),
+					wallMs: Date.now() - rubT0,
+					hitTurnLimit: false,
+					aborted: Boolean(signal?.aborted),
+				}));
+		}
+
 		// Helper: zero-tool Meta-Prompter forked from shared trunk (`P -> P'`)
 		const generateMutatedStrategy = async (params: {
 			gen: number;
@@ -362,7 +439,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				worktreeDir: worktrees[0].dir,
 				modelRuntime,
 				model,
-				thinkingLevel,
+				thinkingLevel: auxReasoningThinking,
 				projectTrusted,
 				mode: "meta_prompt",
 				prompt: metaGenPrompt,
@@ -420,6 +497,12 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 
 			// Phase A: Evaluate every job in parallel WITHOUT mutating shared `population`.
 			// Every error is caught at the job boundary so no sibling worktree is ever torn down mid-run.
+			// Soft straggler pacing: once >= 75% of siblings have finished and >= 2 passed, politely
+			// steer runaway stragglers (> 1.5x median wall and >= 90s) to wrap up in 2 turns (never hard-kills).
+			const steerHandles: Array<ChildSteerHandle | undefined> = new Array(jobs.length);
+			const finishedWalls: number[] = [];
+			let genPassedCount = 0;
+
 			const evaluateOneJob = async (job: WorkerJob, idx: number): Promise<EvaluatedJobResult> => {
 				const t0 = Date.now();
 				try {
@@ -484,6 +567,9 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						captureBranchEntries: archiveMode === "worker_self_place",
 						envOverrides: workerEnvOverrides,
 						signal,
+						onSteerHandle: (h) => {
+							steerHandles[idx] = h;
+						},
 						onProgress: (p) => {
 							workerStates[idx].turns = p.turns;
 							workerStates[idx].lastTool = p.lastTool;
@@ -635,6 +721,8 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 									: "edited";
 
 					workerStates[idx].status = runRes.error ? "failed" : "done";
+					finishedWalls.push(elite.wallMs);
+					if (status === "passed") genPassedCount++;
 					emitGenProgress(`Gen ${gen}: finished ${job.id} (${status}, fit=${fitness})`);
 
 					return {
@@ -677,7 +765,31 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			};
 
 			const genT0 = Date.now();
-			const settled = await Promise.allSettled(jobs.map((job, idx) => evaluateOneJob(job, idx)));
+			const stragglerMinFinished = Math.ceil(jobs.length * 0.75);
+			const stragglerTimer =
+				jobs.length >= 3
+					? setInterval(() => {
+							if (finishedWalls.length < stragglerMinFinished || genPassedCount < 2) return;
+							const sorted = [...finishedWalls].sort((a, b) => a - b);
+							const medianWall = sorted[Math.floor(sorted.length / 2)];
+							const elapsed = Date.now() - genT0;
+							if (elapsed < Math.max(90_000, medianWall * 1.5)) return;
+							for (let i = 0; i < jobs.length; i++) {
+								if (workerStates[i].status === "running") {
+									steerHandles[i]?.steer(
+										"[Pacing notice: most sibling workers have already finished. Wrap up your current edit and run tests within the next 2 turns.]",
+										2,
+									);
+								}
+							}
+						}, 5_000)
+					: null;
+			let settled: PromiseSettledResult<EvaluatedJobResult>[];
+			try {
+				settled = await Promise.allSettled(jobs.map((job, idx) => evaluateOneJob(job, idx)));
+			} finally {
+				if (stragglerTimer) clearInterval(stragglerTimer);
+			}
 			phaseWallMs.genWallMs.push(Date.now() - genT0);
 
 			// Phase B: Commit settled results in DETERMINISTIC slot order (`job.slot` ascending)
@@ -706,6 +818,59 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 			const genOutcomes: WorkerOutcome[] = [];
 			const operatorsUsed: Record<string, number> = {};
 
+			// Pre-classify in parallel when an island's semantic archive is already saturated (`>= targetCells`),
+			// because the cell set is fixed and candidates can be labeled concurrently at low thinking.
+			const preclassifiedNiche = new Map<string, ReturnType<typeof parseCellPlacement>["niche"]>();
+			if (archiveMode === "semantic_classifier" || archiveMode === "worker_self_place") {
+				const parallelTasks: Array<Promise<void>> = [];
+				const seenParallelFp = new Set<string>();
+				for (const item of evaluated) {
+					if (!item.candidate || item.aborted) continue;
+					const fpKey = `${item.candidate.islandId}:${item.candidate.fingerprint}`;
+					if (seenParallelFp.has(fpKey)) continue;
+					if (population.isDuplicateOnIsland(item.candidate.islandId, item.candidate.fingerprint)) continue;
+					const islElites = population.island(item.candidate.islandId).elites();
+					if (islElites.length < targetCells) continue;
+					seenParallelFp.add(fpKey);
+					const cand = item.candidate;
+					const clsPrompt =
+						archiveMode === "semantic_classifier"
+							? buildNeutralClassifierPrompt(config.task, islElites, cand, targetCells)
+							: buildWorkerSelfPlacePrompt(islElites, cand, targetCells);
+					const clsTrunk: TrunkSnapshot =
+						archiveMode === "worker_self_place" && item.workerFileEntries && item.workerFileEntries.length > 0
+							? { ...trunk, fileEntries: item.workerFileEntries }
+							: trunk;
+					parallelTasks.push(
+						(async () => {
+							const clsRes = await runForkedPiSession({
+								repoRoot,
+								worktreeDir: worktrees[0].dir,
+								modelRuntime,
+								model: archiveMode === "worker_self_place" ? workerModel : model,
+								thinkingLevel: classifierThinking,
+								projectTrusted,
+								mode: "judge",
+								prompt: clsPrompt,
+								maxTurns: 1,
+								trunk: clsTrunk,
+								signal,
+							});
+							phaseUsage.classifier = addUsage(phaseUsage.classifier, clsRes.usage);
+							totalUsage = addUsage(totalUsage, clsRes.usage);
+							if (clsRes.aborted || signal?.aborted) aborted = true;
+							const parsed = parseCellPlacement(clsRes.finalText, islElites, cand, targetCells);
+							preclassifiedNiche.set(fpKey, parsed.niche);
+						})(),
+					);
+				}
+				if (parallelTasks.length > 0) {
+					const clsParT0 = Date.now();
+					await Promise.all(parallelTasks);
+					phaseWallMs.classifierMs += Date.now() - clsParT0;
+				}
+			}
+
 			for (const item of evaluated) {
 				if (item.aborted) aborted = true;
 				totalUsage = addUsage(totalUsage, item.outcome.usage);
@@ -717,8 +882,12 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					const existingBefore = population.findByFingerprint(item.candidate.fingerprint);
 					const isDup = population.isDuplicateOnIsland(item.candidate.islandId, item.candidate.fingerprint);
 					if (!isDup) {
+						const fpKey = `${item.candidate.islandId}:${item.candidate.fingerprint}`;
+						const preNiche = preclassifiedNiche.get(fpKey);
 						const islElites = population.island(item.candidate.islandId).elites();
-						if (archiveMode === "unstructured") {
+						if (preNiche) {
+							item.candidate.niche = preNiche;
+						} else if (archiveMode === "unstructured") {
 							const placed = classifyUnstructuredNiche(item.candidate, islElites, targetCells);
 							item.candidate.niche = placed.niche;
 						} else if (archiveMode === "semantic_classifier" || archiveMode === "worker_self_place") {
@@ -742,7 +911,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 									worktreeDir: worktrees[0].dir,
 									modelRuntime,
 									model: archiveMode === "worker_self_place" ? workerModel : model,
-									thinkingLevel,
+									thinkingLevel: classifierThinking,
 									projectTrusted,
 									mode: "judge",
 									prompt: clsPrompt,
@@ -873,7 +1042,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 				worktreeDir: worktrees[0].dir,
 				modelRuntime,
 				model,
-				thinkingLevel,
+				thinkingLevel: auxReasoningThinking,
 				projectTrusted,
 				mode: "meta_prompt",
 				prompt: hypPrompt,
@@ -1316,6 +1485,19 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 					rubricContext?: string;
 				}> => {
 					if (!useAgenticRubric) return { rubricTrunk: trunk };
+					if (eagerRubricPromise) {
+						eagerRubricConsumed = true;
+						const res = await eagerRubricPromise;
+						phaseWallMs.agenticRubricMs += res.wallMs;
+						phaseUsage.agenticRubric = addUsage(phaseUsage.agenticRubric, res.usage);
+						totalUsage = addUsage(totalUsage, res.usage);
+						if (res.hitTurnLimit) rubricHitTurnLimit = true;
+						if (res.aborted || signal?.aborted) {
+							aborted = true;
+							return { rubricTrunk: trunk };
+						}
+						return { rubricTrunk: res.rubricTrunk, rubricContext: res.rubricContext };
+					}
 					const rubT0 = Date.now();
 					// Ensure worktrees[0] is clean at baseline HEAD so the verifier never reads a stale worker diff.
 					await pool.resetSlot(worktrees[0]);
@@ -1359,7 +1541,17 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						phase: "judge",
 						message: `J23 Judge: running cross-test tournament (${initialPool.length} pool) ∥ repo-grounded rubric verifier...`,
 					});
-					if (worktrees.length >= 2) {
+					// When eagerRubricPromise is already running on its own read-only worktree, ALL worker
+					// slots (`worktrees`) are free for parallel Cross-Testing!
+					if (eagerRubricPromise) {
+						const [ct, rub] = await Promise.all([
+							runCrossTestPhase(worktrees),
+							runAgenticRubricPhase(),
+						]);
+						crossTestTournament = ct;
+						rubricTrunk = rub.rubricTrunk;
+						rubricContext = rub.rubricContext;
+					} else if (worktrees.length >= 2) {
 						const [ct, rub] = await Promise.all([
 							runCrossTestPhase(worktrees.slice(1)),
 							runAgenticRubricPhase(),
@@ -1447,7 +1639,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 						worktreeDir: worktrees[0].dir,
 						modelRuntime,
 						model: judgeModel,
-						thinkingLevel,
+						thinkingLevel: auxReasoningThinking,
 						projectTrusted,
 						mode: "judge",
 						prompt: judgePrompt,
@@ -1571,6 +1763,11 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 
 		return result;
 	} finally {
+		signal?.removeEventListener("abort", onOuterAbortForRubric);
+		if (eagerRubricPromise && !eagerRubricConsumed) {
+			eagerRubricAbort.abort();
+			await eagerRubricPromise.catch(() => {});
+		}
 		await pool.dispose();
 	}
 }

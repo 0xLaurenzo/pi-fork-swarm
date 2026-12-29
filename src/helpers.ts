@@ -205,3 +205,18 @@ export function formatDuration(ms: number): string {
 	const rem = String(totalSec % 60).padStart(2, "0");
 	return `${mins}m${rem}s`;
 }
+
+const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * Cap thinking effort for fast auxiliary non-coding LLM calls (semantic classifier,
+ * hypothesis brainstormer, final 1-turn judge) while keeping full `thinkingLevel`
+ * on Scout, all coding Workers, and the 5-turn Agentic Rubric Verifier.
+ */
+export function capAuxThinking<T extends string>(level: T | undefined, cap: "low" | "medium"): T | undefined {
+	if (!level) return level;
+	const curIdx = THINKING_ORDER.indexOf(level as (typeof THINKING_ORDER)[number]);
+	const capIdx = THINKING_ORDER.indexOf(cap);
+	if (curIdx < 0 || capIdx < 0) return level;
+	return (curIdx > capIdx ? cap : level) as T;
+}

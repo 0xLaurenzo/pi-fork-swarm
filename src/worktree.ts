@@ -196,6 +196,7 @@ export class WorktreePool {
 	private readonly baseDirtyPatch: string;
 	private readonly tempRoot: string;
 	private readonly worktrees: ManagedWorktree[] = [];
+	private readonly readOnlyWorktrees: ManagedWorktree[] = [];
 	/** Canonical snapshot commit reused across every slot when the user has tracked dirty changes. */
 	private canonicalBaseCommit: string;
 
@@ -319,6 +320,36 @@ export class WorktreePool {
 			});
 		}
 		return this.worktrees.slice(0, count);
+	}
+
+	/**
+	 * Allocate a lightweight read-only detached worktree at `canonicalBaseCommit` without
+	 * cloning any Cargo target cache (for concurrent read-only verification such as the
+	 * eager Agentic Rubric Verifier). Automatically cleaned up by `dispose()`.
+	 */
+	async allocateReadOnlySlot(): Promise<ManagedWorktree> {
+		const idx = this.readOnlyWorktrees.length;
+		const dir = path.join(this.tempRoot, `readonly-${idx}`);
+		const buildDir = path.join(this.tempRoot, `readonly-build-${idx}`);
+		await fs.promises.mkdir(buildDir, { recursive: true });
+		const add = await runGit(this.repoRoot, [
+			"worktree",
+			"add",
+			"--detach",
+			dir,
+			this.canonicalBaseCommit,
+		]);
+		if (add.exitCode !== 0) {
+			throw new Error(`Failed to create read-only detached git worktree ${dir}: ${add.stderr.trim()}`);
+		}
+		const wt: ManagedWorktree = {
+			slot: -(idx + 1),
+			dir: fs.realpathSync(dir),
+			buildDir: fs.realpathSync(buildDir),
+			baseCommit: this.canonicalBaseCommit,
+		};
+		this.readOnlyWorktrees.push(wt);
+		return wt;
 	}
 
 	/**
@@ -447,10 +478,11 @@ export class WorktreePool {
 
 	/** Remove ONLY temporary worktrees owned by this pool (never runs repo-wide `git worktree prune`). */
 	async dispose(): Promise<void> {
-		for (const wt of this.worktrees) {
+		for (const wt of [...this.worktrees, ...this.readOnlyWorktrees]) {
 			await runGit(this.repoRoot, ["worktree", "remove", "--force", wt.dir]);
 		}
 		this.worktrees.length = 0;
+		this.readOnlyWorktrees.length = 0;
 		await fs.promises.rm(this.tempRoot, { recursive: true, force: true }).catch(() => {});
 	}
 }
