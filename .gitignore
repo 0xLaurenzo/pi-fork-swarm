@@ -1,0 +1,5 @@
+node_modules/
+.DS_Store
+*.log
+.pi/swarm-runs/
+.pi/swarm-telemetry.jsonl

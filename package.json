@@ -1,9 +1,17 @@
 {
-  "name": "@inkling/pi-fork-swarm",
-  "version": "0.1.0",
-  "description": "Model-agnostic Pi extension for shared-trunk session-forked parallel coding swarms with isolated git worktrees, MAP-Elites refinement, and judge selection.",
+  "name": "@0xlaurenzo/pi-fork-swarm",
+  "version": "0.2.0",
+  "description": "Model-agnostic Pi extension for shared-trunk session-forked evolutionary coding swarms with isolated git worktrees, semantic MAP-Elites, cross-test-first J23 judging, and chokepoint telemetry.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xLaurenzo/pi-fork-swarm.git"
+  },
+  "homepage": "https://github.com/0xLaurenzo/pi-fork-swarm#readme",
+  "bugs": {
+    "url": "https://github.com/0xLaurenzo/pi-fork-swarm/issues"
+  },
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -16,6 +24,7 @@
     "src",
     "README.md",
     "CHANGELOG.md",
+    "LICENSE",
     "tsconfig.json"
   ],
   "pi": {
