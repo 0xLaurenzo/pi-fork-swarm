@@ -158,11 +158,11 @@ export async function runCrossTestTournament(options: {
 	worktrees: readonly ManagedWorktree[];
 	repoRoot: string;
 	verification: VerificationConfig;
-	/** Optional cap on unique sibling test suites executed (defaults to 8, preferring largest suites first). */
+	/** Optional cap on unique sibling test suites executed (defaults to 5, preferring largest integration suites first). */
 	maxUniqueSuites?: number;
 	signal?: AbortSignal;
 }): Promise<CrossTestTournamentResult> {
-	const { finalists, pool, worktrees, repoRoot, verification, maxUniqueSuites = 8, signal } = options;
+	const { finalists, pool, worktrees, repoRoot, verification, maxUniqueSuites = 5, signal } = options;
 	const t0 = Date.now();
 
 	const byCandidateId = new Map<string, CrossTestCandidateSummary>();

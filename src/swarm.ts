@@ -1415,7 +1415,7 @@ export async function runForkSwarm(options: RunSwarmOptions): Promise<SwarmResul
 
 		const useCrossTest = Boolean(config.evolution.crossTestJudge) && Boolean(effectiveVerification.testCommand);
 		const useAgenticRubric = Boolean(config.evolution.agenticRubricJudge);
-		const crossTestPoolSize = Math.max(judgeFinalistsCount * 2, 10);
+		const crossTestPoolSize = Math.min(Math.max(judgeFinalistsCount + 1, 6), 8);
 		const initialPool = useCrossTest
 			? population.topForCrossTest(crossTestPoolSize)
 			: population.topForSelection(judgeFinalistsCount);
